@@ -15,6 +15,8 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 		config_dir /srv/config
 		config_repo acme-config.git
 		secret correct horse battery staple
+		hook http://localhost:8080/hook/one
+		hook https://localhost:8443/hook/two
 	}`)
 
 	var cfg Config
@@ -36,6 +38,9 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 	}
 	if cfg.Secret != "correct horse battery staple" {
 		t.Errorf("secret = %q", cfg.Secret)
+	}
+	if len(cfg.Hooks) != 2 || cfg.Hooks[0] != "http://localhost:8080/hook/one" || cfg.Hooks[1] != "https://localhost:8443/hook/two" {
+		t.Errorf("hooks = %#v", cfg.Hooks)
 	}
 }
 
@@ -132,6 +137,21 @@ func TestValidateRejectsRelativeConfigDir(t *testing.T) {
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error for relative config_dir")
+	}
+}
+
+func TestValidateRejectsInvalidHook(t *testing.T) {
+	for _, hook := range []string{"not a url", "ftp://localhost/hook", "http:///hook"} {
+		cfg := Config{
+			ListenAddr: ":22",
+			RepoRoot:   DefaultRepoRoot,
+			ConfigDir:  DefaultConfigDir,
+			ConfigRepo: DefaultConfigRepo,
+			Hooks:      []string{hook},
+		}
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("hook %q should fail validation", hook)
+		}
 	}
 }
 

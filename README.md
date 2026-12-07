@@ -14,8 +14,8 @@ worktree of the config repository's main branch, checked out at `config_dir`.
 
 - Module IDs: `githost` (Caddy app) and `http.handlers.githost` (HTTP handler).
 - Caddyfile global option: `githost { ... }` with `listen_addr`, `repo_root`,
-  `config_dir`, `config_repo`, and `secret`. Unknown subdirectives and extra
-  arguments are rejected.
+  `config_dir`, `config_repo`, `secret`, and one or more `hook` URLs. Unknown
+  subdirectives and extra arguments are rejected.
 - Caddyfile site directive: `githost` with no arguments, registered after
   `basic_auth`. It serves read-only smart HTTP (`info/refs` and
   `git-upload-pack`) for the same repositories and ACLs as SSH. Push is
@@ -51,6 +51,8 @@ Caddyfile:
 		config_dir /etc/caddy/githost
 		config_repo server-access.git
 		secret "correct horse battery staple"
+		hook http://localhost:8080/gitops
+		hook http://localhost:8081/audit
 	}
 }
 
@@ -70,7 +72,11 @@ Equivalent JSON:
       "repo_root": "/var/lib/caddy/git",
       "config_dir": "/etc/caddy/githost",
       "config_repo": "server-access.git",
-      "secret": "correct horse battery staple"
+      "secret": "correct horse battery staple",
+      "hook": [
+        "http://localhost:8080/gitops",
+        "http://localhost:8081/audit"
+      ]
     }
   }
 }
@@ -89,6 +95,12 @@ in Caddy storage instead.
 `config_repo` names the bare repository under `repo_root` that holds the config
 tree. It defaults to `server-access.git`, must be a single path component, and
 may omit the `.git` suffix. Admins reach it as `ssh://git@host/<config_repo>`.
+
+`hook` may appear multiple times. After a successful SSH push updates refs, each
+URL is called with `GET` and query variables `repo` (`<org>/<name>.git`) and
+`branches` (comma-separated short branch names; a deletion is `:branch`). Hooks
+are best effort: a request error, timeout, or non-2xx response is logged and the
+push still succeeds. Config-repository pushes run hooks after the access sync.
 
 ### HTTP handler
 
@@ -121,7 +133,7 @@ git clone http://alice:password@host:8080/acme/app.git
 
 The JSON module ID is `githost` for the app and `http.handlers.githost` for the
 handler. The app takes `listen_addr`, `repo_root`, `config_dir`, `config_repo`,
-and `secret`; the handler takes no fields. There is no user list in JSON;
+`secret`, and `hook`; the handler takes no fields. There is no user list in JSON;
 access lives in files.
 
 ### Users file
@@ -309,6 +321,7 @@ org is denied.
 | `pkg/access/` | Users file parsing, org ACL parsing, immutable access snapshots, key authentication, role resolution. |
 | `pkg/repo/` | Repo path parsing and safety checks, bare repo creation, repo listing over the filesystem. |
 | `pkg/backend/` | `Backend` interface, go-git server adapter, per-repo locking, push policy, config-repository tree validation. |
+| `pkg/hook/` | Best-effort post-push HTTP GET hooks. |
 | `pkg/transport/` | SSH server, host key persistence, public-key auth, command allowlist, session dispatch, repository listing, admin repository routing. |
 | `www/Caddyfile` | Shipped Caddyfile, copied to `/srv/www` in the image. Serves `/srv/www` on `:80` and starts `githost` on `:22`. |
 | `test/unit.sh` | Canonical unit layer: one bounded builder container running `gofmt -l . && go vet ./... && go test -timeout=120s ./...`. |
@@ -348,7 +361,8 @@ image as the invoking uid, mounts the fixture Caddyfile, a temporary repo
 root, a temporary config dir, and Caddy data/cache directories, then asserts:
 
 - clone returns the seeded bytes;
-- an owner push becomes visible remotely;
+- an owner push becomes visible remotely and calls every configured post-push
+  hook with the repository and affected branches;
 - a guest push is denied;
 - a coder push to `refs/heads/carol-topic` succeeds and to `refs/heads/main`
   fails;

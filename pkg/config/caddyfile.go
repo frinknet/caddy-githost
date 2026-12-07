@@ -41,6 +41,12 @@ func (c *Config) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.ArgErr()
 				}
 				c.Secret = strings.Join(args, " ")
+			case "hook":
+				var hook string
+				if !d.Args(&hook) {
+					return d.ArgErr()
+				}
+				c.Hooks = append(c.Hooks, hook)
 			default:
 				return d.Errf("unrecognized githost subdirective %q", d.Val())
 			}

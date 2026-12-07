@@ -18,6 +18,7 @@ type Request struct {
 	GitProtocol string
 	Admin       bool
 	Access      *access.Store
+	Hooks       []string
 }
 
 type Backend interface {

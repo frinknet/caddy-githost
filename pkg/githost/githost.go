@@ -54,7 +54,7 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 		return err
 	}
 	g.store = store
-	g.backend = backend.New()
+	g.backend = backend.New(ctx.Logger())
 	var hostKey gossh.Signer
 	if secret := strings.TrimSpace(g.Secret); secret != "" {
 		hostKey, err = transport.HostKeyFromPhrase(secret)
@@ -73,6 +73,7 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 		Store:      g.store,
 		Backend:    g.backend,
 		HostKey:    hostKey,
+		Hooks:      g.Hooks,
 		Logger:     ctx.Logger(),
 	})
 	return nil

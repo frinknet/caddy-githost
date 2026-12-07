@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -48,6 +49,20 @@ func TestCheckPushPolicy(t *testing.T) {
 		Commands: []*packp.Command{command("refs/heads/main")},
 	}); err != nil {
 		t.Errorf("owner push rejected: %v", err)
+	}
+}
+
+func TestAffectedBranches(t *testing.T) {
+	hash := plumbing.NewHash(strings.Repeat("2", 40))
+	commands := []*packp.Command{
+		{Name: plumbing.NewBranchReferenceName("topic"), New: hash},
+		deleteCommand("refs/heads/old"),
+		{Name: plumbing.NewTagReferenceName("v1"), New: hash},
+		{Name: plumbing.NewBranchReferenceName("main"), New: hash},
+	}
+
+	if got, want := affectedBranches(commands), []string{":old", "main", "topic"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("affectedBranches = %#v, want %#v", got, want)
 	}
 }
 

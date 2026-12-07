@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
 	"github.com/frinknet/caddy-githost/pkg/access"
+	"github.com/frinknet/caddy-githost/pkg/hook"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -18,14 +21,16 @@ import (
 	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/utils/ioutil"
+	"go.uber.org/zap"
 )
 
 type GoGit struct {
-	locks sync.Map
+	locks  sync.Map
+	logger *zap.Logger
 }
 
-func New() *GoGit {
-	return &GoGit{}
+func New(logger *zap.Logger) *GoGit {
+	return &GoGit{logger: logger}
 }
 
 func (b *GoGit) UploadPack(ctx context.Context, req Request, stdin io.Reader, stdout, _ io.Writer) error {
@@ -99,6 +104,7 @@ func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, s
 
 	var deleteRepo bool
 	var adminSyncErr error
+	var pushedBranches []string
 	err = transport.ReceivePack(ctx, st,
 		io.NopCloser(stdin),
 		ioutil.WriteNopCloser(stdout),
@@ -123,7 +129,8 @@ func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, s
 					deleteRepo = remove && err == nil
 					return err
 				},
-				PostReceive: func(context.Context, *transport.PostReceiveInfo) error {
+				PostReceive: func(_ context.Context, info *transport.PostReceiveInfo) error {
+					pushedBranches = affectedBranches(info.Commands)
 					if !req.Admin {
 						return nil
 					}
@@ -147,9 +154,32 @@ func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, s
 		return adminSyncErr
 	}
 	if deleteRepo {
-		return repo.RemoveBare(req.Root, req.Dir)
+		if err := repo.RemoveBare(req.Root, req.Dir); err != nil {
+			return err
+		}
 	}
+	repoName := req.Repo.String()
+	if req.Admin {
+		repoName = filepath.Base(req.Dir)
+	}
+	hook.Fire(context.WithoutCancel(ctx), b.logger, req.Hooks, repoName, pushedBranches)
 	return nil
+}
+
+func affectedBranches(commands []*packp.Command) []string {
+	branches := make([]string, 0, len(commands))
+	for _, cmd := range commands {
+		if !strings.HasPrefix(string(cmd.Name), "refs/heads/") {
+			continue
+		}
+		branch := cmd.Name.Short()
+		if cmd.Action() == packp.Delete {
+			branch = ":" + branch
+		}
+		branches = append(branches, branch)
+	}
+	sort.Strings(branches)
+	return branches
 }
 
 const confirmDeleteOption = "confirm-delete"

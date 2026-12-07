@@ -12,11 +12,16 @@ FIXTURES=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/e2e/fixtures
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 WORK=$(mktemp -d)
 CID=
+HOOK_PORT=${E2E_HOOK_PORT:-18080}
+HOOK_PID=
 SSH_OPTS="-o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
 
 cleanup() {
 	if [ -n "$CID" ]; then
 		timeout 20s docker rm -f "$CID" >/dev/null 2>&1 || true
+	fi
+	if [ -n "$HOOK_PID" ]; then
+		kill "$HOOK_PID" >/dev/null 2>&1 || true
 	fi
 	rm -rf "$WORK"
 }
@@ -29,6 +34,8 @@ fail() {
 
 command -v git >/dev/null 2>&1 || fail "git is required on the host"
 command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen is required on the host"
+command -v python3 >/dev/null 2>&1 || fail "python3 is required on the host"
+command -v curl >/dev/null 2>&1 || fail "curl is required on the host"
 
 image_version=$(timeout 20s docker run --rm "$IMAGE" version | awk '{print $1}')
 [ -n "$image_version" ] || fail "could not read the image's Caddy version"
@@ -82,8 +89,38 @@ user_line() {
 printf '@alice owner\n@bob guest\n@carol coder\n@mallory block\n' >"$WORK/config/acme.access"
 printf '@alice\n' >"$WORK/config/admins"
 
+cat >"$WORK/hook_server.py" <<'PY'
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+out = sys.argv[1]
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        with open(out, "a") as f:
+            f.write(self.path + "\n")
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+HTTPServer(("0.0.0.0", int(sys.argv[2])), Handler).serve_forever()
+PY
+python3 "$WORK/hook_server.py" "$WORK/hook.out" "$HOOK_PORT" &
+HOOK_PID=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	if timeout 2s curl -fsS "http://127.0.0.1:$HOOK_PORT/ready" >/dev/null 2>&1; then
+		break
+	fi
+	sleep 1
+done
+: >"$WORK/hook.out"
+
 CID=$(timeout 60s docker run -d \
 	-u "$(id -u):$(id -g)" \
+	--add-host host.docker.internal:host-gateway \
+	-e "E2E_HOOK_PORT=$HOOK_PORT" \
 	-p "127.0.0.1:$PORT:2222" \
 	-p "127.0.0.1:$HTTP_PORT:8080" \
 	-v "$FIXTURES/Caddyfile:/etc/caddy/Caddyfile:ro" \
@@ -160,6 +197,16 @@ git -C "$WORK/clone" -c user.name=e2e -c user.email=e2e@example.com commit -qm o
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s git -C "$WORK/clone" push -q origin HEAD:refs/heads/main
 remote_head=$(GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 30s git ls-remote "$URL" refs/heads/main | awk '{print $1}')
 [ "$(git -C "$WORK/clone" rev-parse HEAD)" = "$remote_head" ] || fail "owner push was not visible remotely"
+[ -f "$WORK/hook.out" ] || fail "post-push hook was not called"
+[ "$(wc -l <"$WORK/hook.out")" -eq 2 ] || {
+	cat "$WORK/hook.out" >&2
+	timeout 10s docker logs "$CID" 2>&1 | tail -40 >&2 || true
+	fail "expected two post-push hook calls"
+}
+grep -q '/hook/one?branches=main&repo=acme%2Fapp.git' "$WORK/hook.out" ||
+	fail "first post-push hook did not receive repo and branches"
+grep -q '/hook/two?branches=main&repo=acme%2Fapp.git' "$WORK/hook.out" ||
+	fail "second post-push hook did not receive repo and branches"
 
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_bob")" timeout 60s git clone -q "$URL" "$WORK/bob-clone"
 printf 'guest push\n' >>"$WORK/bob-clone/README"
