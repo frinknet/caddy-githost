@@ -116,12 +116,13 @@ authenticate the request first, for example with `basic_auth`:
 }
 ```
 
-The directive takes no arguments. It reads the authenticated handle from
-`http.auth.user.id`, which `basic_auth` (or another authenticator) sets, and
-normalizes it to `@<handle>`. A request with no handle gets `401`. The handler
-shares the app's users file, admins file, and org ACLs, so an HTTP clone uses
-the same read rules as SSH. The config repository is readable over HTTP only
-by admins.
+The directive takes no arguments (serve all readable repos) or a block with
+`origin`, `branch`, `worktree`, and/or `serve` subdirectives. It reads the
+authenticated handle from `http.auth.user.id`, which `basic_auth` (or another
+authenticator) sets, and normalizes it to `@<handle>`. A request with no handle
+gets `401` unless the repo's org grants `@public read`. The handler shares the
+app's users file, admins file, and org ACLs, so an HTTP clone uses the same
+read rules as SSH. The config repository is readable over HTTP only by admins.
 
 Only read-only smart HTTP is served: `GET .../info/refs?service=git-upload-pack`
 and `POST .../git-upload-pack`. `git-receive-pack` and
@@ -133,51 +134,94 @@ git clone http://alice:password@host:8080/acme/app.git
 
 The JSON module ID is `githost` for the app and `http.handlers.githost` for the
 handler. The app takes `listen_addr`, `repo_root`, `config_dir`, `config_repo`,
-`secret`, and `hook`; the handler takes no fields. There is no user list in JSON;
-access lives in files.
+`secret`, and `hook`; the handler takes `origin`, `branch`, `worktree`, and
+`serve` fields when used as a worktree tracker or selective HTTP server. There
+is no user list in JSON; access lives in files.
 
 ### Worktree tracking
 
-The site-level `githost` directive can also track a git worktree, enabling
-gitops workflows. When configured with `origin`, `branch`, and `worktree dir`,
-it checks out the tracked branch from the bare repository into the worktree
+The site-level `githost` directive can track a git worktree, enabling gitops
+workflows. When configured with `origin`, `branch`, and `worktree dir`, it
+checks out the tracked branch from the bare repository into the worktree
 directory. Any SSH push to that branch updates the worktree automatically,
 overwriting local changes (hard reset) so there are never merge conflicts at
-the directory level.
+the directory level. A worktree-only block passes through HTTP requests — it
+does not serve Git smart HTTP by itself.
 
 ```caddyfile
-:8080 {
+example.com {
     githost {
-        origin git@host:org/repo.git
+        origin acme/site.git
         branch main
-        worktree dir /srv/www/site1
+        worktree dir /srv/www/site
     }
+    root * /srv/www/site
     file_server
 }
 ```
 
-- `origin` is the git URL of the repository (e.g., `git@host:org/repo.git`).
-  Only the path component (`org/repo.git`) is used to match against the bare
-  repositories under `repo_root`.
+- `origin` is the internal repo path (e.g., `acme/site.git`), matching a bare
+  repository under `repo_root`.
 - `branch` is the branch to track (e.g., `main`). If the branch does not exist
   in the bare repo yet, it is created from `main`.
 - `worktree dir` is the absolute path to the worktree directory. Files served
   by `file_server` (or another file handler) come from this directory.
 
-Multiple `githost` directives may appear on the same site to track different
-repos/branches/directories. The directive also serves read-only smart HTTP for
-the tracked repository (same as the argument-less form).
+### Serving Git over HTTP selectively
 
-When the `templates` handler is also enabled on the site, three template
-functions become available for gitops scripting:
+By default, `githost` with no block serves read-only smart HTTP for all
+repositories the authenticated handle can read. To limit which repos are
+exposed, use a block with `serve` entries:
 
-- `{{ gitcommit "message" }}` stages all changes and commits them with the
-  given message.
-- `{{ gitmerge <branch> }}` resets the worktree hard to the given branch
-  (fast-forward style merge).
-- `{{ gitchange <branch> }}` switches the worktree to the given branch.
+```caddyfile
+git.example.com {
+    githost {
+        serve acme/*
+        serve public/*
+    }
+}
+```
 
-Each function fails if no worktree is configured for the handler.
+- `serve` accepts glob patterns (e.g., `acme/*` matches `acme/app.git`,
+  `acme/tools.git`). When a block is present, only repos matching a `serve`
+  glob (or the tracked worktree repo) are served over HTTP.
+- Multiple `serve` entries may be listed.
+
+You can combine worktree tracking and serving in one block, or split them
+across sites or `handle` blocks:
+
+```caddyfile
+example.com {
+    githost {
+        origin acme/site.git
+        branch main
+        worktree dir /srv/www/site
+    }
+    handle /git/* {
+        uri strip_prefix /git
+        githost {
+            serve acme/*
+            serve public/*
+        }
+    }
+    root * /srv/www/site
+    file_server
+}
+```
+
+### Public (anonymous) repositories
+
+An org's ACL file (`<config_dir>/<org>.access`) may grant `@public read` to
+allow anonymous HTTP clone/fetch without `basic_auth`:
+
+```text
+# <config_dir>/public.access
+@public read
+```
+
+When `@public` is present in an org's ACL, unauthenticated requests to any
+repo in that org are served read-only. `@public` may only have the `guest`
+role (read, no push). Repos without `@public` require an authenticated handle.
 
 ### Users file
 

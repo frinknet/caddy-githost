@@ -156,6 +156,7 @@ func ParseFiles(files map[string][]byte) (*Snapshot, error) {
 		byHandle: make(map[string]*User, len(users)),
 		acls:     make(map[string]map[string]Role),
 		admins:   admins,
+		publics:  make(map[string]struct{}),
 	}
 	for _, u := range users {
 		snap.byHandle[u.Handle] = u
@@ -174,6 +175,9 @@ func ParseFiles(files map[string][]byte) (*Snapshot, error) {
 				return nil, err
 			}
 			snap.acls[org] = acl
+			if _, ok := acl["@public"]; ok {
+				snap.publics[org] = struct{}{}
+			}
 		default:
 			return nil, fmt.Errorf("unexpected config file %q", name)
 		}

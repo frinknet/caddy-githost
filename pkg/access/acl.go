@@ -33,7 +33,7 @@ func parseACL(org string, r io.Reader, knownHandle func(string) bool) (map[strin
 		if err != nil {
 			return nil, fmt.Errorf("%s.access line %d: %w", org, lineNo, err)
 		}
-		if !knownHandle(handle) {
+		if handle != "@public" && !knownHandle(handle) {
 			return nil, fmt.Errorf("%s.access line %d: unknown handle %q", org, lineNo, handle)
 		}
 		if _, ok := acl[handle]; ok {
@@ -43,6 +43,9 @@ func parseACL(org string, r io.Reader, knownHandle func(string) bool) (map[strin
 		role, err := ParseRole(fields[1])
 		if err != nil {
 			return nil, fmt.Errorf("%s.access line %d: %w", org, lineNo, err)
+		}
+		if handle == "@public" && role != RoleGuest {
+			return nil, fmt.Errorf("%s.access line %d: @public may only have role guest, got %q", org, lineNo, role)
 		}
 		acl[handle] = role
 	}

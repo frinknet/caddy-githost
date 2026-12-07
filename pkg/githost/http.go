@@ -10,6 +10,7 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 )
@@ -21,11 +22,34 @@ func init() {
 }
 
 // HTTPHandler serves read-only Git smart HTTP for repositories managed by the
-// githost app. When configured with origin/branch/worktree, it also tracks a
-// worktree that is updated on SSH pushes to that branch.
+// githost app.
+//
+// No block = serve all readable repos (backward compatible):
+//
+//	githost
+//
+// Block with worktree tracking = sync files from SSH pushes, pass through
+// HTTP requests that don't match the tracked repo:
+//
+//	githost {
+//	    origin acme/site.git
+//	    branch main
+//	    worktree dir /srv/www/site
+//	}
+//
+// Block with serve = serve only allowlisted repos over HTTP:
+//
+//	githost {
+//	    serve acme/*
+//	    serve public/*
+//	}
+//
+// Block with both = track worktree and serve allowlisted repos.
 type HTTPHandler struct {
 	app      *GitHost
 	worktree *backend.WorktreeConfig
+	serve    []string
+	hasBlock bool
 }
 
 // CaddyModule returns the Caddy module information.
@@ -57,21 +81,17 @@ func (h *HTTPHandler) Provision(ctx caddy.Context) error {
 
 // UnmarshalCaddyfile parses the githost directive.
 // No arguments = read-only HTTP Git for all repos.
-// With block = worktree tracking:
-//   githost {
-//       origin git@host:org/repo.git
-//       branch main
-//       worktree dir /srv/www/site1
-//   }
+// With block = worktree tracking and/or serve allowlist.
 func (h *HTTPHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next()
 	if !d.NextBlock(0) {
-		// No block - read-only mode, no args
+		// No block - serve all readable repos (backward compatible)
 		return nil
 	}
 
-	// Parse worktree config block
+	h.hasBlock = true
 	h.worktree = &backend.WorktreeConfig{}
+
 	for d.NextBlock(0) {
 		switch d.Val() {
 		case "origin":
@@ -79,12 +99,8 @@ func (h *HTTPHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 			if !d.Args(&origin) {
 				return d.ArgErr()
 			}
-			// Parse "org/repo.git" from "git@host:org/repo.git"
-			if idx := strings.LastIndex(origin, ":"); idx >= 0 {
-				h.worktree.RepoPath = origin[idx+1:]
-			} else {
-				h.worktree.RepoPath = origin
-			}
+			// origin is the internal repo path, e.g. "org/repo.git"
+			h.worktree.RepoPath = origin
 		case "branch":
 			if !d.Args(&h.worktree.Branch) {
 				return d.ArgErr()
@@ -95,6 +111,12 @@ func (h *HTTPHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				return d.ArgErr()
 			}
 			h.worktree.Dir = dir
+		case "serve":
+			var repo string
+			if !d.Args(&repo) {
+				return d.ArgErr()
+			}
+			h.serve = append(h.serve, repo)
 		default:
 			return d.Errf("unrecognized githost directive %q", d.Val())
 		}
@@ -103,22 +125,30 @@ func (h *HTTPHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 }
 
 // ServeHTTP serves Git smart HTTP. It accepts only the read-only upload-pack
-// service; receive-pack and push are refused.
-func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyhttp.Handler) error {
+// service; receive-pack and push are refused. Paths that don't match a
+// served repo are passed to the next handler.
+func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	if h.app == nil {
 		return caddyhttp.Error(http.StatusInternalServerError, errors.New("githost: app is not provisioned"))
 	}
 
+	repoPath, action, ok := splitHTTPPath(r.URL.Path)
+	if !ok {
+		return next.ServeHTTP(w, r)
+	}
+
+	// When a block is present, enforce an allowlist. Pass through repos
+	// that aren't explicitly served or tracked.
+	if h.hasBlock && !h.isServable(repoPath) {
+		return next.ServeHTTP(w, r)
+	}
+
 	handle := requestHandle(r)
-	if handle == "" {
+	if handle == "" && !h.isAnonymousAllowed(repoPath) {
 		w.Header().Set("WWW-Authenticate", `Basic realm="githost"`)
 		return caddyhttp.Error(http.StatusUnauthorized, errors.New("githost: authentication required"))
 	}
 
-	repoPath, action, ok := splitHTTPPath(r.URL.Path)
-	if !ok {
-		return caddyhttp.Error(http.StatusNotFound, errors.New("githost: not found"))
-	}
 	if action == "receive-pack" {
 		return caddyhttp.Error(http.StatusForbidden, errors.New("githost: push is not available over HTTP"))
 	}
@@ -166,6 +196,104 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request, _ caddyh
 	}
 }
 
+// isServable reports whether the given repo path is served by this handler.
+// When no block is present (serveAll mode), every readable repo is servable.
+// When a block is present, only repos matching a `serve` glob or the tracked
+// worktree repo are servable.
+func (h *HTTPHandler) isServable(repoPath string) bool {
+	if !h.hasBlock {
+		return true
+	}
+	if h.worktree != nil && h.worktree.RepoPath == repoPath {
+		return true
+	}
+	for _, pattern := range h.serve {
+		if matched, _ := filepath.Match(pattern, repoPath); matched {
+			return true
+		}
+	}
+	return false
+}
+
+// isAnonymousAllowed reports whether anonymous requests (no authenticated
+// handle) may read the given repo. This is true when the repo's org grants
+// @public read access in its ACL file.
+func (h *HTTPHandler) isAnonymousAllowed(repoPath string) bool {
+	rp, err := repo.Parse(repoPath)
+	if err != nil {
+		return false
+	}
+	snap := h.app.store.Snapshot()
+	if snap == nil {
+		return false
+	}
+	return snap.IsPublic(rp.Org)
+}
+
+func (h *HTTPHandler) requestFor(r *http.Request, handle, repoPath string) (backend.Request, error) {
+	req := backend.Request{
+		Handle:      handle,
+		GitProtocol: r.Header.Get("Git-Protocol"),
+	}
+
+	snap := h.app.store.Snapshot()
+	if snap == nil {
+		return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: access store is not configured"))
+	}
+
+	// Authenticated handle required for non-anonymous access
+	if handle != "" {
+		if !snap.HasHandle(handle) {
+			return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: unknown handle"))
+		}
+	}
+
+	if repoPath == h.app.ConfigRepo || repoPath == strings.TrimSuffix(h.app.ConfigRepo, ".git") {
+		if handle == "" || !snap.IsAdmin(handle) {
+			return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: config repository requires admin"))
+		}
+		req.Root = h.app.RepoRoot
+		req.Dir = filepath.Join(h.app.RepoRoot, h.app.ConfigRepo)
+		req.Admin = true
+		req.Access = h.app.store
+		if !repo.Exists(req.Dir) {
+			return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
+		}
+		return req, nil
+	}
+
+	rp, err := repo.Parse(repoPath)
+	if err != nil {
+		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
+	}
+
+	// Anonymous access: require @public in the org ACL
+	if handle == "" {
+		if !snap.IsPublic(rp.Org) {
+			return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: repository is not publicly readable"))
+		}
+		req.Role = accessRoleGuest
+	} else {
+		role := snap.Role(rp.Org, handle)
+		if !role.CanRead() {
+			return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: access denied"))
+		}
+		req.Role = role
+	}
+
+	dir, err := rp.Dir(h.app.RepoRoot)
+	if err != nil {
+		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
+	}
+	req.Repo = rp
+	req.Root = h.app.RepoRoot
+	req.Dir = dir
+	if !repo.Exists(req.Dir) {
+		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
+	}
+	return req, nil
+}
+
 type trackingWriter struct {
 	http.ResponseWriter
 	wrote bool
@@ -210,53 +338,6 @@ func splitHTTPPath(path string) (repoPath, action string, ok bool) {
 	}
 }
 
-func (h *HTTPHandler) requestFor(r *http.Request, handle, repoPath string) (backend.Request, error) {
-	req := backend.Request{
-		Handle:      handle,
-		GitProtocol: r.Header.Get("Git-Protocol"),
-	}
-
-	snap := h.app.store.Snapshot()
-	if snap == nil || !snap.HasHandle(handle) {
-		return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: unknown handle"))
-	}
-
-	if repoPath == h.app.ConfigRepo || repoPath == strings.TrimSuffix(h.app.ConfigRepo, ".git") {
-		if !snap.IsAdmin(handle) {
-			return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: config repository requires admin"))
-		}
-		req.Root = h.app.RepoRoot
-		req.Dir = filepath.Join(h.app.RepoRoot, h.app.ConfigRepo)
-		req.Admin = true
-		req.Access = h.app.store
-		if !repo.Exists(req.Dir) {
-			return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
-		}
-		return req, nil
-	}
-
-	rp, err := repo.Parse(repoPath)
-	if err != nil {
-		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
-	}
-	role := snap.Role(rp.Org, handle)
-	if !role.CanRead() {
-		return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: access denied"))
-	}
-	dir, err := rp.Dir(h.app.RepoRoot)
-	if err != nil {
-		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
-	}
-	req.Repo = rp
-	req.Root = h.app.RepoRoot
-	req.Dir = dir
-	req.Role = role
-	if !repo.Exists(req.Dir) {
-		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
-	}
-	return req, nil
-}
-
 func parseHTTPHandler(h httpcaddyfile.Helper) (caddyhttp.MiddlewareHandler, error) {
 	var handler HTTPHandler
 	if err := handler.UnmarshalCaddyfile(h.Dispenser); err != nil {
@@ -271,3 +352,6 @@ var (
 	_ caddyhttp.MiddlewareHandler = (*HTTPHandler)(nil)
 	_ caddyfile.Unmarshaler       = (*HTTPHandler)(nil)
 )
+
+// accessRoleGuest is the role assigned to anonymous readers of public repos.
+var accessRoleGuest = access.RoleGuest

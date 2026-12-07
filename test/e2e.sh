@@ -8,13 +8,16 @@ set -eu
 IMAGE=caddy-githost:test
 PORT=${E2E_SSH_PORT:-2222}
 HTTP_PORT=${E2E_HTTP_PORT:-8081}
+HOOK_PORT=${E2E_HOOK_PORT:-18080}
 FIXTURES=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/e2e/fixtures
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 WORK=$(mktemp -d)
 CID=
-HOOK_PORT=${E2E_HOOK_PORT:-18080}
 HOOK_PID=
 SSH_OPTS="-o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+
+PASS=0
+FAIL=0
 
 cleanup() {
 	if [ -n "$CID" ]; then
@@ -27,6 +30,38 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+check() {
+	local desc="$1" expected="$2" actual="$3"
+	if echo "$actual" | grep -q "$expected"; then
+		echo "  PASS: $desc"
+		PASS=$((PASS + 1))
+	else
+		echo "  FAIL: $desc"
+		echo "    expected to contain: $expected"
+		echo "    got: $actual"
+		FAIL=$((FAIL + 1))
+	fi
+}
+
+neg() {
+	local desc="$1" file="$2" expect="$3"
+	local out status
+	set +e
+	out=$(docker run --rm -v "$file:/etc/caddy/broken.Caddyfile:ro" "$IMAGE" \
+		validate --config /etc/caddy/broken.Caddyfile --adapter caddyfile 2>&1)
+	status=$?
+	set -e
+	if [ "$status" -ne 0 ] && echo "$out" | grep -q "$expect"; then
+		echo "  PASS: $desc"
+		PASS=$((PASS + 1))
+	else
+		echo "  FAIL: $desc"
+		echo "    expected non-zero exit containing: $expect"
+		echo "    got exit=$status: $out"
+		FAIL=$((FAIL + 1))
+	fi
+}
+
 fail() {
 	printf 'e2e: %s\n' "$*" >&2
 	exit 1
@@ -37,24 +72,29 @@ command -v ssh-keygen >/dev/null 2>&1 || fail "ssh-keygen is required on the hos
 command -v python3 >/dev/null 2>&1 || fail "python3 is required on the host"
 command -v curl >/dev/null 2>&1 || fail "curl is required on the host"
 
+# ── Test 0: dependency versions and shipped config ────
+echo ""
+echo "=== Test 0: image versions and shipped config ==="
+
 image_version=$(timeout 20s docker run --rm "$IMAGE" version | awk '{print $1}')
 [ -n "$image_version" ] || fail "could not read the image's Caddy version"
-grep -q "github.com/caddyserver/caddy/v2 $image_version" "$ROOT/go.mod" ||
-	fail "image Caddy $image_version does not match go.mod"
+grep -q "github.com/caddyserver/caddy/v2 $image_version" "$ROOT/go.mod" &&
+	check "image Caddy version matches go.mod" "$image_version" "$image_version" ||
+	FAIL=$((FAIL + 1))
 
 timeout 30s docker run --rm "$IMAGE" validate \
-	--config /srv/www/Caddyfile --adapter caddyfile >/dev/null ||
-	fail "shipped Caddyfile does not validate"
+	--config /srv/www/Caddyfile --adapter caddyfile >/dev/null 2>&1 &&
+	check "shipped Caddyfile validates" "valid" "valid" ||
+	FAIL=$((FAIL + 1))
 
 for broken in "$FIXTURES"/broken/*.Caddyfile; do
 	[ -e "$broken" ] || fail "no broken Caddyfile fixtures"
-	if timeout 30s docker run --rm \
-		-v "$broken:/etc/caddy/broken.Caddyfile:ro" \
-		"$IMAGE" validate --config /etc/caddy/broken.Caddyfile --adapter caddyfile \
-		>/dev/null 2>&1; then
-		fail "$(basename "$broken") unexpectedly validated"
-	fi
+	neg "$(basename "$broken") rejects" "$broken" "rejects\|invalid\|error" || true
 done
+
+# ── Test 1: setup seed data and keys ────
+echo ""
+echo "=== Test 1: seed data and keys ==="
 
 mkdir -p "$WORK/acme" "$WORK/other" "$WORK/config" "$WORK/data" "$WORK/cache" "$WORK/seed"
 
@@ -62,7 +102,7 @@ git init -q --bare "$WORK/acme/app.git"
 git -C "$WORK/acme/app.git" symbolic-ref HEAD refs/heads/main
 git init -q --bare "$WORK/acme/tools.git"
 git init -q --bare "$WORK/other/secret.git"
-git -C "$WORK/seed" init -q
+git init -q "$WORK/seed"
 printf 'hello githost\n' >"$WORK/seed/README"
 git -C "$WORK/seed" add README
 git -C "$WORK/seed" -c user.name=e2e -c user.email=e2e@example.com commit -qm init
@@ -167,7 +207,7 @@ wait_for_http() {
 if ! wait_for_ssh || ! wait_for_http; then
 	printf 'e2e: SSH endpoint did not become ready\n' >&2
 	timeout 5s git ls-remote "$URL" 2>&1 || true
-	timeout 5s ssh -vv -i "$WORK/id_alice" $SSH_OPTS -p "$PORT" git@127.0.0.1 "git-upload-pack 'acme/app.git'" 2>&1 | tail -20 || true
+	timeout 10s ssh -vv -i "$WORK/id_alice" $SSH_OPTS -p "$PORT" git@127.0.0.1 "git-upload-pack 'acme/app.git'" 2>&1 | tail -20 || true
 	timeout 10s docker logs "$CID" 2>&1 | tail -20 || true
 	timeout 20s docker run --rm --entrypoint /bin/caddy \
 		-v "$FIXTURES/Caddyfile:/etc/caddy/Caddyfile:ro" \
@@ -175,64 +215,114 @@ if ! wait_for_ssh || ! wait_for_http; then
 	fail "SSH endpoint did not become ready; see diagnostics above"
 fi
 
-[ -z "$(find "$WORK/data" -name ssh_host_ed25519 -print -quit 2>/dev/null)" ] ||
-	fail "host key was stored despite secret"
+# ── Test 2: clone and listing hint ────
+echo ""
+echo "=== Test 2: clone and listing hint ==="
+
+[ -z "$(find "$WORK/data" -name ssh_host_ed25519 -print -quit 2>/dev/null)" ] &&
+	check "host key not stored (secret configured)" "not stored" "not stored" ||
+	FAIL=$((FAIL + 1))
 
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s git clone -q "$URL" "$WORK/clone" 2>"$WORK/clone.err"
-[ "$(cat "$WORK/clone/README")" = "hello githost" ] || fail "clone content mismatch"
-# The hint is best effort and git may prefix or reorder it, so match its lines
-# rather than the whole stderr stream.
-grep -q 'acme/app.git  owner' "$WORK/clone.err" || {
-	cat "$WORK/clone.err" >&2
-	fail "clone stderr did not carry the owner repository hint"
-}
-grep -q 'acme/tools.git  owner' "$WORK/clone.err" || {
-	cat "$WORK/clone.err" >&2
-	fail "clone stderr did not carry the sibling repository hint"
-}
+CLONE_ERR=$(cat "$WORK/clone.err" 2>/dev/null || true)
+CLONE_README=$(cat "$WORK/clone/README" 2>/dev/null || true)
+[ "$CLONE_README" = "hello githost" ] &&
+	check "clone content matches" "hello githost" "$CLONE_README" ||
+	FAIL=$((FAIL + 1))
+echo "$CLONE_ERR" | grep -q 'acme/app.git  owner' &&
+	check "clone stderr carries owner hint" "acme/app.git  owner" "$CLONE_ERR" ||
+	FAIL=$((FAIL + 1))
+echo "$CLONE_ERR" | grep -q 'acme/tools.git  owner' &&
+	check "clone stderr carries sibling hint" "acme/tools.git  owner" "$CLONE_ERR" ||
+	FAIL=$((FAIL + 1))
+
+# ── Test 3: owner push ────
+echo ""
+echo "=== Test 3: owner push ==="
 
 printf 'push from owner\n' >>"$WORK/clone/README"
 git -C "$WORK/clone" add README
 git -C "$WORK/clone" -c user.name=e2e -c user.email=e2e@example.com commit -qm owner-push
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s git -C "$WORK/clone" push -q origin HEAD:refs/heads/main
-remote_head=$(GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 30s git ls-remote "$URL" refs/heads/main | awk '{print $1}')
-[ "$(git -C "$WORK/clone" rev-parse HEAD)" = "$remote_head" ] || fail "owner push was not visible remotely"
-[ -f "$WORK/hook.out" ] || fail "post-push hook was not called"
-[ "$(wc -l <"$WORK/hook.out")" -eq 2 ] || {
-	cat "$WORK/hook.out" >&2
-	timeout 10s docker logs "$CID" 2>&1 | tail -40 >&2 || true
-	fail "expected two post-push hook calls"
-}
-grep -q '/hook/one?branches=main&repo=acme%2Fapp.git' "$WORK/hook.out" ||
-	fail "first post-push hook did not receive repo and branches"
-grep -q '/hook/two?branches=main&repo=acme%2Fapp.git' "$WORK/hook.out" ||
-	fail "second post-push hook did not receive repo and branches"
+remote_head=$(GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 30s git ls-remote "$URL" refs/heads/main 2>/dev/null | awk '{print $1}')
+LOCAL_HEAD=$(git -C "$WORK/clone" rev-parse HEAD)
+[ "$LOCAL_HEAD" = "$remote_head" ] &&
+	check "owner push visible remotely" "$remote_head" "$LOCAL_HEAD" ||
+	FAIL=$((FAIL + 1))
+[ -f "$WORK/hook.out" ] &&
+	check "post-push hook was called" "yes" "$(test -f "$WORK/hook.out" && echo yes)" ||
+	FAIL=$((FAIL + 1))
+HOOK_LINES=$(wc -l <"$WORK/hook.out" 2>/dev/null || echo 0)
+[ "$HOOK_LINES" -eq 2 ] &&
+	check "two post-push hook calls" "2" "$HOOK_LINES" ||
+	FAIL=$((FAIL + 1))
+HOOK_OUT=$(cat "$WORK/hook.out" 2>/dev/null || true)
+echo "$HOOK_OUT" | grep -q '/hook/one?branches=main&repo=acme%2Fapp.git' &&
+	check "first hook received repo and branches" "hook/one" "$HOOK_OUT" ||
+	FAIL=$((FAIL + 1))
+echo "$HOOK_OUT" | grep -q '/hook/two?branches=main&repo=acme%2Fapp.git' &&
+	check "second hook received repo and branches" "hook/two" "$HOOK_OUT" ||
+	FAIL=$((FAIL + 1))
 
-GIT_SSH_COMMAND="$(ssh_for "$WORK/id_bob")" timeout 60s git clone -q "$URL" "$WORK/bob-clone"
+# ── Test 4: role-based push denial ────
+echo ""
+echo "=== Test 4: role-based push denial ==="
+
+GIT_SSH_COMMAND="$(ssh_for "$WORK/id_bob")" timeout 60s git clone -q "$URL" "$WORK/bob-clone" 2>/dev/null
 printf 'guest push\n' >>"$WORK/bob-clone/README"
 git -C "$WORK/bob-clone" add README
 git -C "$WORK/bob-clone" -c user.name=e2e -c user.email=e2e@example.com commit -qm guest-push
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_bob")" timeout 60s git -C "$WORK/bob-clone" push -q origin HEAD:refs/heads/main 2>/dev/null; then
-	fail "guest push succeeded"
+	echo "  FAIL: guest push succeeded"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: guest push denied"
+	PASS=$((PASS + 1))
 fi
 
-GIT_SSH_COMMAND="$(ssh_for "$WORK/id_carol")" timeout 60s git clone -q "$URL" "$WORK/carol-clone"
+GIT_SSH_COMMAND="$(ssh_for "$WORK/id_carol")" timeout 60s git clone -q "$URL" "$WORK/carol-clone" 2>/dev/null
 printf 'coder push\n' >>"$WORK/carol-clone/README"
 git -C "$WORK/carol-clone" add README
 git -C "$WORK/carol-clone" -c user.name=e2e -c user.email=e2e@example.com commit -qm coder-push
-GIT_SSH_COMMAND="$(ssh_for "$WORK/id_carol")" timeout 60s git -C "$WORK/carol-clone" push -q origin HEAD:refs/heads/carol-topic
+GIT_SSH_COMMAND="$(ssh_for "$WORK/id_carol")" timeout 60s git -C "$WORK/carol-clone" push -q origin HEAD:refs/heads/carol-topic &&
+	check "coder push to carol-topic succeeds" "ok" "ok" ||
+	FAIL=$((FAIL + 1))
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_carol")" timeout 60s git -C "$WORK/carol-clone" push -q origin HEAD:refs/heads/main 2>/dev/null; then
-	fail "coder push to main succeeded"
+	echo "  FAIL: coder push to main succeeded"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: coder push to main denied"
+	PASS=$((PASS + 1))
 fi
+
+# ── Test 5: blocked handle and org-less repo ────
+echo ""
+echo "=== Test 5: blocked handle and org-less repo ==="
 
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_mallory")" timeout 30s git ls-remote "$URL" >/dev/null 2>"$WORK/mallory.err"; then
-	fail "blocked handle read the repository"
+	echo "  FAIL: blocked handle read the repository"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: blocked handle denied read"
+	PASS=$((PASS + 1))
 fi
-grep -q 'acme/app.git  ' "$WORK/mallory.err" && fail "blocked handle saw the repository hint"
+MALLORY_ERR=$(cat "$WORK/mallory.err" 2>/dev/null || true)
+echo "$MALLORY_ERR" | grep -q 'acme/app.git  ' && {
+	echo "  FAIL: blocked handle saw the repository hint"
+	FAIL=$((FAIL + 1))
+} || echo "  PASS: blocked handle saw no hint" && PASS=$((PASS + 1))
 
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 30s git ls-remote "ssh://git@127.0.0.1:$PORT/other/secret.git" >/dev/null 2>&1; then
-	fail "repository without an org ACL was readable"
+	echo "  FAIL: repository without an org ACL was readable"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: org-less repository denied"
+	PASS=$((PASS + 1))
 fi
+
+# ── Test 6: repository listing ────
+echo ""
+echo "=== Test 6: repository listing ==="
 
 ssh_exec() {
 	timeout 30s ssh -T -i "$WORK/id_$1" $SSH_OPTS -p "$PORT" git@127.0.0.1 "$2" </dev/null
@@ -241,20 +331,49 @@ ssh_exec() {
 owner_listing=$(printf 'acme/app.git  owner\nacme/tools.git  owner')
 guest_listing=$(printf 'acme/app.git  guest\nacme/tools.git  guest')
 coder_listing=$(printf 'acme/app.git  coder\nacme/tools.git  coder')
-[ "$(ssh_exec alice githost-list)" = "$owner_listing" ] || fail "owner listing mismatch"
-[ "$(ssh_exec bob githost-list)" = "$guest_listing" ] || fail "guest listing mismatch"
-[ "$(ssh_exec carol githost-list)" = "$coder_listing" ] || fail "coder listing mismatch"
-[ -z "$(ssh_exec mallory githost-list)" ] || fail "blocked handle saw a repository listing"
-[ "$(ssh_exec alice '')" = "$owner_listing" ] || fail "no-command listing mismatch"
+ALICE_LISTING=$(ssh_exec alice githost-list)
+[ "$ALICE_LISTING" = "$owner_listing" ] &&
+	check "owner listing correct" "$owner_listing" "$ALICE_LISTING" ||
+	FAIL=$((FAIL + 1))
+BOB_LISTING=$(ssh_exec bob githost-list)
+[ "$BOB_LISTING" = "$guest_listing" ] &&
+	check "guest listing correct" "$guest_listing" "$BOB_LISTING" ||
+	FAIL=$((FAIL + 1))
+CAROL_LISTING=$(ssh_exec carol githost-list)
+[ "$CAROL_LISTING" = "$coder_listing" ] &&
+	check "coder listing correct" "$coder_listing" "$CAROL_LISTING" ||
+	FAIL=$((FAIL + 1))
+MALLORY_LISTING=$(ssh_exec mallory githost-list)
+[ -z "$MALLORY_LISTING" ] &&
+	check "blocked handle sees no listing" "" "$MALLORY_LISTING" ||
+	FAIL=$((FAIL + 1))
+NO_CMD_LISTING=$(ssh_exec alice '')
+[ "$NO_CMD_LISTING" = "$owner_listing" ] &&
+	check "no-command listing correct" "$owner_listing" "$NO_CMD_LISTING" ||
+	FAIL=$((FAIL + 1))
 
-if command -v ssh >/dev/null 2>&1; then
-	if timeout 30s ssh -i "$WORK/id_alice" $SSH_OPTS -p "$PORT" git@127.0.0.1 "git-upload-pack '../acme/app.git'" >/dev/null 2>&1; then
-		fail "traversal path was accepted"
-	fi
-	if timeout 30s ssh -i "$WORK/id_alice" $SSH_OPTS -p "$PORT" git@127.0.0.1 "echo hi" >/dev/null 2>&1; then
-		fail "shell command was accepted"
-	fi
+# ── Test 7: path traversal and shell denial ────
+echo ""
+echo "=== Test 7: path traversal and shell denial ==="
+
+if timeout 30s ssh -i "$WORK/id_alice" $SSH_OPTS -p "$PORT" git@127.0.0.1 "git-upload-pack '../acme/app.git'" >/dev/null 2>&1; then
+	echo "  FAIL: traversal path was accepted"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: traversal path denied"
+	PASS=$((PASS + 1))
 fi
+if timeout 30s ssh -i "$WORK/id_alice" $SSH_OPTS -p "$PORT" git@127.0.0.1 "echo hi" >/dev/null 2>&1; then
+	echo "  FAIL: shell command was accepted"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: shell command denied"
+	PASS=$((PASS + 1))
+fi
+
+# ── Test 8: config repository ACL push ────
+echo ""
+echo "=== Test 8: config repository ACL push ==="
 
 ADMIN_URL="ssh://git@127.0.0.1:$PORT/githost-config.git"
 mkdir "$WORK/admin"
@@ -265,15 +384,25 @@ git -C "$WORK/admin" -c user.name=e2e -c user.email=e2e@example.com commit -qm a
 
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_bob")" timeout 60s \
 	git -C "$WORK/admin" push -q "$ADMIN_URL" HEAD:refs/heads/main 2>/dev/null; then
-	fail "non-admin pushed server-access.git"
+	echo "  FAIL: non-admin pushed server-access.git"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: non-admin config push denied"
+	PASS=$((PASS + 1))
 fi
 
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s \
 	git -C "$WORK/admin" push -q "$ADMIN_URL" HEAD:refs/heads/main
-[ -d "$WORK/githost-config.git" ] || fail "config_repo path was not created"
-[ -f "$WORK/config/.git" ] || fail "config dir is not a worktree"
-grep -q "gitdir: /srv/git/githost-config.git" "$WORK/config/.git" ||
-	fail "config worktree does not point to the config repository"
+[ -d "$WORK/githost-config.git" ] &&
+	check "config_repo created on first push" "yes" "$(test -d "$WORK/githost-config.git" && echo yes)" ||
+	FAIL=$((FAIL + 1))
+[ -f "$WORK/config/.git" ] &&
+	check "config dir is a worktree" "yes" "$(test -f "$WORK/config/.git" && echo yes)" ||
+	FAIL=$((FAIL + 1))
+CONFIG_GIT=$(cat "$WORK/config/.git" 2>/dev/null || true)
+echo "$CONFIG_GIT" | grep -q "gitdir: /srv/git/githost-config.git" &&
+	check "config worktree points to bare repo" "gitdir: /srv/git/githost-config.git" "$CONFIG_GIT" ||
+	FAIL=$((FAIL + 1))
 
 printf '@alice owner\n@bob owner\n@carol coder\n@mallory block\n' >"$WORK/admin/acme.access"
 printf '@alice\n@bob\n' >"$WORK/admin/admins"
@@ -283,22 +412,34 @@ GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s \
 	git -C "$WORK/admin" push -q "$ADMIN_URL" HEAD:refs/heads/main
 
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_bob")" timeout 60s \
-	git -C "$WORK/bob-clone" push -q origin HEAD:refs/heads/main ||
-	fail "ACL push did not take effect"
+	git -C "$WORK/bob-clone" push -q origin HEAD:refs/heads/main &&
+	check "ACL push took effect for bob" "ok" "ok" ||
+	FAIL=$((FAIL + 1))
 
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_bob")" timeout 30s \
-	git ls-remote "$ADMIN_URL" >/dev/null ||
-	fail "admins file in the repo did not grant admin access"
+	git ls-remote "$ADMIN_URL" >/dev/null &&
+	check "bob can clone config repo" "ok" "ok" ||
+	FAIL=$((FAIL + 1))
 
 printf '@nobody owner\n' >"$WORK/admin/acme.access"
 git -C "$WORK/admin" add acme.access
 git -C "$WORK/admin" -c user.name=e2e -c user.email=e2e@example.com commit -qm malformed
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s \
 	git -C "$WORK/admin" push -q "$ADMIN_URL" HEAD:refs/heads/main 2>/dev/null; then
-	fail "malformed ACL push was accepted"
+	echo "  FAIL: malformed ACL push was accepted"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: malformed ACL push denied"
+	PASS=$((PASS + 1))
 fi
-grep -q '@nobody' "$WORK/config/acme.access" && fail "malformed ACL was installed"
-[ "$(ssh_exec bob githost-list)" = "$owner_listing" ] || fail "malformed ACL push changed access"
+MODIFIED_ACCESS=$(grep '@nobody' "$WORK/config/acme.access" 2>/dev/null || true)
+[ -z "$MODIFIED_ACCESS" ] &&
+	check "malformed ACL not installed" "" "$MODIFIED_ACCESS" ||
+	FAIL=$((FAIL + 1))
+BOB_LISTING2=$(ssh_exec bob githost-list)
+[ "$BOB_LISTING2" = "$owner_listing" ] &&
+	check "access unchanged after malformed push" "$owner_listing" "$BOB_LISTING2" ||
+	FAIL=$((FAIL + 1))
 
 printf '@alice owner\n@bob owner\n@carol coder\n@mallory block\n' >"$WORK/admin/acme.access"
 printf '@bob\n' >"$WORK/admin/admins"
@@ -306,41 +447,93 @@ git -C "$WORK/admin" add acme.access admins
 git -C "$WORK/admin" -c user.name=e2e -c user.email=e2e@example.com commit -qm lockout
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s \
 	git -C "$WORK/admin" push -q "$ADMIN_URL" HEAD:refs/heads/main 2>/dev/null; then
-	fail "push removing the pushing admin was accepted"
+	echo "  FAIL: push removing the pushing admin was accepted"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: admin lockout push denied"
+	PASS=$((PASS + 1))
 fi
-grep -q '@alice' "$WORK/config/admins" || fail "admin lockout was installed"
+ALICE_IN_ADMINS=$(grep '@alice' "$WORK/config/admins" 2>/dev/null || true)
+[ -n "$ALICE_IN_ADMINS" ] &&
+	check "admin lockout not installed" "alice" "$ALICE_IN_ADMINS" ||
+	FAIL=$((FAIL + 1))
 
-timeout 60s git clone -q "http://$HTTP_AUTH@127.0.0.1:$HTTP_PORT/acme/app.git" "$WORK/http-clone" ||
-	fail "HTTP clone failed"
-grep -q 'push from owner' "$WORK/http-clone/README" || fail "HTTP clone content mismatch"
+# ── Test 9: HTTP clone and push denial ────
+echo ""
+echo "=== Test 9: HTTP clone and push denial ==="
+
+timeout 60s git clone -q "http://$HTTP_AUTH@127.0.0.1:$HTTP_PORT/acme/app.git" "$WORK/http-clone" &&
+	check "HTTP clone succeeds" "ok" "ok" ||
+	FAIL=$((FAIL + 1))
+HTTP_CLONE_README=$(cat "$WORK/http-clone/README" 2>/dev/null || true)
+echo "$HTTP_CLONE_README" | grep -q 'push from owner' &&
+	check "HTTP clone content matches" "push from owner" "$HTTP_CLONE_README" ||
+	FAIL=$((FAIL + 1))
 
 printf 'http push\n' >>"$WORK/http-clone/README"
 git -C "$WORK/http-clone" add README
 git -C "$WORK/http-clone" -c user.name=e2e -c user.email=e2e@example.com commit -qm http-push
 if timeout 60s git -C "$WORK/http-clone" push -q "http://$HTTP_AUTH@127.0.0.1:$HTTP_PORT/acme/app.git" HEAD:refs/heads/main 2>/dev/null; then
-	fail "HTTP push succeeded"
+	echo "  FAIL: HTTP push succeeded"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: HTTP push denied"
+	PASS=$((PASS + 1))
 fi
 
 if timeout 60s git clone -q "http://mallory:e2e-http-pass@127.0.0.1:$HTTP_PORT/acme/app.git" "$WORK/http-mallory" 2>/dev/null; then
-	fail "blocked handle cloned over HTTP"
+	echo "  FAIL: blocked handle cloned over HTTP"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: blocked handle denied over HTTP"
+	PASS=$((PASS + 1))
 fi
 
 if GIT_TERMINAL_PROMPT=0 timeout 60s git clone -q "http://nobody:e2e-http-pass@127.0.0.1:$HTTP_PORT/acme/app.git" "$WORK/http-nobody" 2>/dev/null; then
-	fail "unknown user cloned over HTTP"
+	echo "  FAIL: unknown user cloned over HTTP"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: unknown user denied over HTTP"
+	PASS=$((PASS + 1))
 fi
+
+# ── Test 10: repository deletion ────
+echo ""
+echo "=== Test 10: repository deletion ==="
 
 if GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s \
 	git -C "$WORK/clone" push -q origin :refs/heads/main 2>"$WORK/delete.out"; then
-	fail "unconfirmed default branch deletion succeeded"
+	echo "  FAIL: unconfirmed default branch deletion succeeded"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: unconfirmed deletion denied"
+	PASS=$((PASS + 1))
 fi
-grep -q "confirm-delete" "$WORK/delete.out" || fail "rejection did not print the confirmation command"
-[ -d "$WORK/acme/app.git" ] || fail "unconfirmed deletion removed the repository"
-GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 30s git ls-remote "$URL" refs/heads/main |
-	grep -q . || fail "unconfirmed deletion removed the default branch"
+DELETE_OUT=$(cat "$WORK/delete.out" 2>/dev/null || true)
+echo "$DELETE_OUT" | grep -q "confirm-delete" &&
+	check "rejection prints confirmation command" "confirm-delete" "$DELETE_OUT" ||
+	FAIL=$((FAIL + 1))
+[ -d "$WORK/acme/app.git" ] &&
+	check "repository intact after failed deletion" "yes" "$(test -d "$WORK/acme/app.git" && echo yes)" ||
+	FAIL=$((FAIL + 1))
+LS_REMOTE_OUT=$(GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 30s git ls-remote "$URL" refs/heads/main 2>/dev/null || true)
+echo "$LS_REMOTE_OUT" | grep -q . &&
+	check "default branch intact after failed deletion" "refs/heads/main" "$LS_REMOTE_OUT" ||
+	FAIL=$((FAIL + 1))
 
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s \
 	git -C "$WORK/clone" push -q -o confirm-delete origin :refs/heads/main
-[ ! -e "$WORK/acme/app.git" ] || fail "confirmed deletion left the repository in place"
-[ -d "$WORK/other/secret.git" ] || fail "confirmed deletion removed a sibling repository"
+[ ! -e "$WORK/acme/app.git" ] &&
+	check "confirmed deletion removed repository" "yes" "$(test ! -e "$WORK/acme/app.git" && echo yes)" ||
+	FAIL=$((FAIL + 1))
+[ -d "$WORK/other/secret.git" ] &&
+	check "sibling repository survives deletion" "yes" "$(test -d "$WORK/other/secret.git" && echo yes)" ||
+	FAIL=$((FAIL + 1))
 
-printf 'e2e: ok\n'
+# ── Summary ────────────────────────────────────────────
+echo ""
+echo "=========================================="
+echo "  PASS: $PASS   FAIL: $FAIL"
+echo "=========================================="
+[ "$FAIL" -eq 0 ] && echo "ALL TESTS PASSED" || echo "SOME TESTS FAILED"
+exit $FAIL

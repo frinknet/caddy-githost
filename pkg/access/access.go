@@ -64,6 +64,7 @@ type Snapshot struct {
 	byHandle map[string]*User
 	acls     map[string]map[string]Role
 	admins   map[string]struct{}
+	publics  map[string]struct{}
 }
 
 func (s *Snapshot) Authenticate(key gossh.PublicKey) (string, bool) {
@@ -111,4 +112,12 @@ func (s *Snapshot) CanRead(org, handle string) bool {
 
 func (s *Snapshot) CanPush(org, handle string) bool {
 	return s.Role(org, handle).CanPush()
+}
+
+func (s *Snapshot) IsPublic(org string) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := s.publics[org]
+	return ok
 }
