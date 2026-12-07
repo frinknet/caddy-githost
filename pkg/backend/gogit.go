@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -13,11 +14,13 @@ import (
 	"github.com/frinknet/caddy-githost/pkg/hook"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 	"github.com/go-git/go-billy/v6/osfs"
+	"github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
 	"github.com/go-git/go-git/v6/plumbing/cache"
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/transport"
+	xworktree "github.com/go-git/go-git/v6/x/plumbing/worktree"
 	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/utils/ioutil"
@@ -131,19 +134,44 @@ func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, s
 				},
 				PostReceive: func(_ context.Context, info *transport.PostReceiveInfo) error {
 					pushedBranches = affectedBranches(info.Commands)
-					if !req.Admin {
-						return nil
+					if req.Admin {
+						if req.Access == nil {
+							adminSyncErr = fmt.Errorf("config repository: access store is not configured")
+							return adminSyncErr
+						}
+						if err := SyncWorktree(req.Dir, req.ConfigDir); err != nil {
+							adminSyncErr = err
+							return err
+						}
+						adminSyncErr = req.Access.Reload()
+						if adminSyncErr != nil {
+							return adminSyncErr
+						}
 					}
-					if req.Access == nil {
-						adminSyncErr = fmt.Errorf("config repository: access store is not configured")
-						return adminSyncErr
+					// Sync worktrees for this push (all pushes, admin or not)
+					repoName := req.Repo.String()
+					for _, wc := range req.Worktrees {
+						if wc.RepoPath == repoName {
+							for _, branch := range pushedBranches {
+								if strings.HasPrefix(branch, ":") {
+									continue // deletion, skip
+								}
+								if branch != wc.Branch {
+									continue // not this worktree's branch
+								}
+								if err := SyncWorktreeFromRequest(req.Root, wc, branch); err != nil {
+									if b.logger != nil {
+										b.logger.Error("worktree sync failed",
+											zap.String("repo", repoName),
+											zap.String("branch", branch),
+											zap.String("dir", wc.Dir),
+											zap.Error(err))
+									}
+								}
+							}
+						}
 					}
-					if err := SyncWorktree(req.Dir, req.ConfigDir); err != nil {
-						adminSyncErr = err
-						return err
-					}
-					adminSyncErr = req.Access.Reload()
-					return adminSyncErr
+					return nil
 				},
 			},
 		})
@@ -310,4 +338,74 @@ func checkPushPolicy(req Request, info *transport.PreReceiveInfo) error {
 		}
 	}
 	return nil
+}
+
+// SyncWorktreeFromRequest updates a worktree from its config after a push.
+// If the branch doesn't exist yet in the bare repo, it is created from main.
+func SyncWorktreeFromRequest(repoRoot string, wc WorktreeConfig, branch string) error {
+	barerepo := filepath.Join(repoRoot, wc.RepoPath)
+
+	if !repo.Exists(barerepo) {
+		return nil // Repo doesn't exist yet
+	}
+
+	dotGit := osfs.New(filepath.Join(barerepo, ".git"), osfs.WithBoundOS())
+	dotGitStorage := filesystem.NewStorage(dotGit, cache.NewObjectLRUDefault())
+
+	r, err := git.Open(dotGitStorage, osfs.New(barerepo))
+	if err != nil {
+		return err
+	}
+
+	refName := plumbing.NewBranchReferenceName(branch)
+	ref, err := r.Reference(refName, true)
+	if err != nil {
+		return nil // Branch doesn't exist
+	}
+
+	// Check if worktree metadata already exists
+	wtName := worktreeName(branch)
+	wtMetaDir := filepath.Join(barerepo, ".git", "worktrees", wtName)
+
+	wtManager, err := xworktree.New(dotGitStorage)
+	if err != nil {
+		return err
+	}
+
+	if _, err := os.Stat(wtMetaDir); os.IsNotExist(err) {
+		// Worktree doesn't exist yet - create it
+		if err := os.MkdirAll(wc.Dir, 0o755); err != nil {
+			return err
+		}
+		wtFs := osfs.New(wc.Dir)
+		if err := wtManager.Add(wtFs, wtName, xworktree.WithCommit(ref.Hash()), xworktree.WithDetachedHead()); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	// Worktree exists - hard reset to new commit
+	r2, err := git.PlainOpen(wc.Dir)
+	if err != nil {
+		return err
+	}
+	wt2, err := r2.Worktree()
+	if err != nil {
+		return err
+	}
+	return wt2.Reset(&git.ResetOptions{
+		Commit: ref.Hash(),
+		Mode:   git.HardReset,
+	})
+}
+
+// worktreeName sanitizes a branch name for use as a go-git worktree name.
+// go-git validates worktree names with ^[a-zA-Z0-9\-]+$.
+func worktreeName(branch string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' {
+			return r
+		}
+		return '-'
+	}, branch)
 }

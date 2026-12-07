@@ -136,6 +136,49 @@ handler. The app takes `listen_addr`, `repo_root`, `config_dir`, `config_repo`,
 `secret`, and `hook`; the handler takes no fields. There is no user list in JSON;
 access lives in files.
 
+### Worktree tracking
+
+The site-level `githost` directive can also track a git worktree, enabling
+gitops workflows. When configured with `origin`, `branch`, and `worktree dir`,
+it checks out the tracked branch from the bare repository into the worktree
+directory. Any SSH push to that branch updates the worktree automatically,
+overwriting local changes (hard reset) so there are never merge conflicts at
+the directory level.
+
+```caddyfile
+:8080 {
+    githost {
+        origin git@host:org/repo.git
+        branch main
+        worktree dir /srv/www/site1
+    }
+    file_server
+}
+```
+
+- `origin` is the git URL of the repository (e.g., `git@host:org/repo.git`).
+  Only the path component (`org/repo.git`) is used to match against the bare
+  repositories under `repo_root`.
+- `branch` is the branch to track (e.g., `main`). If the branch does not exist
+  in the bare repo yet, it is created from `main`.
+- `worktree dir` is the absolute path to the worktree directory. Files served
+  by `file_server` (or another file handler) come from this directory.
+
+Multiple `githost` directives may appear on the same site to track different
+repos/branches/directories. The directive also serves read-only smart HTTP for
+the tracked repository (same as the argument-less form).
+
+When the `templates` handler is also enabled on the site, three template
+functions become available for gitops scripting:
+
+- `{{ gitcommit "message" }}` stages all changes and commits them with the
+  given message.
+- `{{ gitmerge <branch> }}` resets the worktree hard to the given branch
+  (fast-forward style merge).
+- `{{ gitchange <branch> }}` switches the worktree to the given branch.
+
+Each function fails if no worktree is configured for the handler.
+
 ### Users file
 
 `<config_dir>/users`, one line per user:

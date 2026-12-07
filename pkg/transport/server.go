@@ -32,6 +32,7 @@ type Options struct {
 	HostKey    gossh.Signer
 	Hooks      []string
 	Logger     *zap.Logger
+	Worktrees  []backend.WorktreeConfig
 }
 
 type Server struct {
@@ -43,6 +44,7 @@ type Server struct {
 	backend    backend.Backend
 	hooks      []string
 	logger     *zap.Logger
+	worktrees  []backend.WorktreeConfig
 	srv        *ssh.Server
 	ln         net.Listener
 	wg         sync.WaitGroup
@@ -62,6 +64,7 @@ func NewServer(opts Options) *Server {
 		backend:    opts.Backend,
 		hooks:      opts.Hooks,
 		logger:     opts.Logger,
+		worktrees:  opts.Worktrees,
 	}
 	s.srv = &ssh.Server{
 		Addr:             opts.ListenAddr,
@@ -154,7 +157,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 		return
 	}
 
-	req := backend.Request{Repo: r, Root: s.repoRoot, Dir: dir, Handle: handle, Role: role, GitProtocol: gitProtocolEnv(sess.Environ()), Hooks: s.hooks}
+	req := backend.Request{Repo: r, Root: s.repoRoot, Dir: dir, Handle: handle, Role: role, GitProtocol: gitProtocolEnv(sess.Environ()), Hooks: s.hooks, Worktrees: s.worktrees}
 	switch action {
 	case actionUploadPack:
 		if !role.CanRead() {
@@ -219,6 +222,7 @@ func (s *Server) handleAdmin(sess ssh.Session, handle string, act action) {
 		Admin:       true,
 		Access:      s.store,
 		Hooks:       s.hooks,
+		Worktrees:   s.worktrees,
 	}
 	var err error
 	switch act {

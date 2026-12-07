@@ -19,6 +19,17 @@ type Request struct {
 	Admin       bool
 	Access      *access.Store
 	Hooks       []string
+	Worktrees   []WorktreeConfig
+}
+
+// WorktreeConfig stores a worktree tracking configuration.
+// RepoPath is the bare repository path relative to repo root (e.g., "org/repo.git").
+// Branch is the branch name to track.
+// Dir is the absolute path to the worktree directory.
+type WorktreeConfig struct {
+	RepoPath string
+	Branch   string
+	Dir      string
 }
 
 type Backend interface {

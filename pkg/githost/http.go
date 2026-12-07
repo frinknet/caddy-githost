@@ -21,9 +21,11 @@ func init() {
 }
 
 // HTTPHandler serves read-only Git smart HTTP for repositories managed by the
-// githost app. Push is refused; only clone and fetch are available.
+// githost app. When configured with origin/branch/worktree, it also tracks a
+// worktree that is updated on SSH pushes to that branch.
 type HTTPHandler struct {
-	app *GitHost
+	app      *GitHost
+	worktree *backend.WorktreeConfig
 }
 
 // CaddyModule returns the Caddy module information.
@@ -45,17 +47,57 @@ func (h *HTTPHandler) Provision(ctx caddy.Context) error {
 		return errors.New("githost: app module has an unexpected type")
 	}
 	h.app = g
+	if h.worktree != nil {
+		if err := g.RegisterWorktree(*h.worktree); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-// UnmarshalCaddyfile parses the githost directive. It takes no arguments.
+// UnmarshalCaddyfile parses the githost directive.
+// No arguments = read-only HTTP Git for all repos.
+// With block = worktree tracking:
+//   githost {
+//       origin git@host:org/repo.git
+//       branch main
+//       worktree dir /srv/www/site1
+//   }
 func (h *HTTPHandler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	d.Next()
-	if d.NextArg() {
-		return d.ArgErr()
+	if !d.NextBlock(0) {
+		// No block - read-only mode, no args
+		return nil
 	}
-	if d.NextBlock(0) {
-		return d.Err("githost: the directive takes no arguments")
+
+	// Parse worktree config block
+	h.worktree = &backend.WorktreeConfig{}
+	for d.NextBlock(0) {
+		switch d.Val() {
+		case "origin":
+			var origin string
+			if !d.Args(&origin) {
+				return d.ArgErr()
+			}
+			// Parse "org/repo.git" from "git@host:org/repo.git"
+			if idx := strings.LastIndex(origin, ":"); idx >= 0 {
+				h.worktree.RepoPath = origin[idx+1:]
+			} else {
+				h.worktree.RepoPath = origin
+			}
+		case "branch":
+			if !d.Args(&h.worktree.Branch) {
+				return d.ArgErr()
+			}
+		case "worktree":
+			var dir string
+			if !d.Args(&dir) {
+				return d.ArgErr()
+			}
+			h.worktree.Dir = dir
+		default:
+			return d.Errf("unrecognized githost directive %q", d.Val())
+		}
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package githost
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,9 +23,10 @@ func init() {
 
 type GitHost struct {
 	config.Config
-	server  *transport.Server
-	store   *access.Store
-	backend backend.Backend
+	server    *transport.Server
+	store     *access.Store
+	backend   backend.Backend
+	worktrees []backend.WorktreeConfig
 }
 
 func (GitHost) CaddyModule() caddy.ModuleInfo {
@@ -75,6 +77,7 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 		HostKey:    hostKey,
 		Hooks:      g.Hooks,
 		Logger:     ctx.Logger(),
+		Worktrees:  g.worktrees,
 	})
 	return nil
 }
@@ -91,6 +94,24 @@ func (g *GitHost) Stop() error {
 		return nil
 	}
 	return g.server.Stop()
+}
+
+// RegisterWorktree registers a worktree configuration for post-push updates.
+func (g *GitHost) RegisterWorktree(cfg backend.WorktreeConfig) error {
+	if cfg.RepoPath == "" {
+		return fmt.Errorf("githost: worktree repo path is required")
+	}
+	if cfg.Branch == "" {
+		return fmt.Errorf("githost: worktree branch is required")
+	}
+	if cfg.Dir == "" {
+		return fmt.Errorf("githost: worktree dir is required")
+	}
+	if !filepath.IsAbs(cfg.Dir) {
+		return fmt.Errorf("githost: worktree dir must be absolute: %q", cfg.Dir)
+	}
+	g.worktrees = append(g.worktrees, cfg)
+	return nil
 }
 
 var (
