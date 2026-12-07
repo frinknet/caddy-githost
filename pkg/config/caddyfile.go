@@ -24,12 +24,12 @@ func (c *Config) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return d.ArgErr()
 				}
 			case "repo_root":
-				if !d.Args(&c.RepoRoot) {
-					return d.ArgErr()
+				if err := c.RepoRoot.UnmarshalCaddyfile(d); err != nil {
+					return err
 				}
 			case "config_dir":
-				if !d.Args(&c.ConfigDir) {
-					return d.ArgErr()
+				if err := c.ConfigDir.UnmarshalCaddyfile(d); err != nil {
+					return err
 				}
 			case "config_repo":
 				if !d.Args(&c.ConfigRepo) {

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/go-git/go-billy/v6"
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
 	"github.com/frinknet/caddy-githost/pkg/repo"
@@ -25,8 +26,10 @@ const (
 type Options struct {
 	ListenAddr string
 	RepoRoot   string
+	RepoFS     billy.Filesystem
 	ConfigRepo string
 	ConfigDir  string
+	ConfigFS   billy.Filesystem
 	Store      *access.Store
 	Backend    backend.Backend
 	HostKey    gossh.Signer
@@ -38,8 +41,10 @@ type Options struct {
 type Server struct {
 	addr       string
 	repoRoot   string
+	repoFS     billy.Filesystem
 	configRepo string
 	configDir  string
+	configFS   billy.Filesystem
 	store      *access.Store
 	backend    backend.Backend
 	hooks      []string
@@ -58,8 +63,10 @@ func NewServer(opts Options) *Server {
 	s := &Server{
 		addr:       opts.ListenAddr,
 		repoRoot:   opts.RepoRoot,
+		repoFS:     opts.RepoFS,
 		configRepo: configRepo,
 		configDir:  opts.ConfigDir,
+		configFS:   opts.ConfigFS,
 		store:      opts.Store,
 		backend:    opts.Backend,
 		hooks:      opts.Hooks,
@@ -157,7 +164,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 		return
 	}
 
-	req := backend.Request{Repo: r, Root: s.repoRoot, Dir: dir, Handle: handle, Role: role, GitProtocol: gitProtocolEnv(sess.Environ()), Hooks: s.hooks, Worktrees: s.worktrees}
+	req := backend.Request{Repo: r, Root: s.repoRoot, RepoFS: s.repoFS, Dir: dir, Handle: handle, Role: role, GitProtocol: gitProtocolEnv(sess.Environ()), Hooks: s.hooks, Worktrees: s.worktrees}
 	switch action {
 	case actionUploadPack:
 		if !role.CanRead() {
@@ -215,8 +222,10 @@ func (s *Server) handleAdmin(sess ssh.Session, handle string, act action) {
 
 	req := backend.Request{
 		Root:        s.repoRoot,
+		RepoFS:      s.repoFS,
 		Dir:         dir,
 		ConfigDir:   s.configDir,
+		ConfigFS:    s.configFS,
 		Handle:      handle,
 		GitProtocol: gitProtocolEnv(sess.Environ()),
 		Admin:       true,

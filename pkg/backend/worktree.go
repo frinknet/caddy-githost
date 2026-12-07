@@ -23,7 +23,7 @@ func SyncWorktree(repoDir, configDir string) error {
 		return fmt.Errorf("config repository: %s is not a bare repository", repoDir)
 	}
 
-	st, err := openStore(repoDir)
+	st, err := openStore(repoDir, nil)
 	if err != nil {
 		return err
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/hook"
 	"github.com/frinknet/caddy-githost/pkg/repo"
+	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing"
@@ -37,7 +38,7 @@ func New(logger *zap.Logger) *GoGit {
 }
 
 func (b *GoGit) UploadPack(ctx context.Context, req Request, stdin io.Reader, stdout, _ io.Writer) error {
-	st, err := openStore(req.Dir)
+	st, err := openStore(req.Dir, repoFSFor(req))
 	if err != nil {
 		return err
 	}
@@ -57,7 +58,7 @@ func (b *GoGit) UploadPack(ctx context.Context, req Request, stdin io.Reader, st
 }
 
 func (b *GoGit) UploadPackInfoRefs(ctx context.Context, req Request, stdout io.Writer) error {
-	st, err := openStore(req.Dir)
+	st, err := openStore(req.Dir, repoFSFor(req))
 	if err != nil {
 		return err
 	}
@@ -76,7 +77,7 @@ func (b *GoGit) UploadPackInfoRefs(ctx context.Context, req Request, stdout io.W
 }
 
 func (b *GoGit) UploadPackHTTP(ctx context.Context, req Request, stdin io.Reader, stdout io.Writer) error {
-	st, err := openStore(req.Dir)
+	st, err := openStore(req.Dir, repoFSFor(req))
 	if err != nil {
 		return err
 	}
@@ -96,7 +97,7 @@ func (b *GoGit) UploadPackHTTP(ctx context.Context, req Request, stdin io.Reader
 }
 
 func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, stdout, _ io.Writer) error {
-	st, err := openStore(req.Dir)
+	st, err := openStore(req.Dir, repoFSFor(req))
 	if err != nil {
 		return err
 	}
@@ -320,11 +321,32 @@ func (b *GoGit) repoLock(dir string) *sync.RWMutex {
 	return lock.(*sync.RWMutex)
 }
 
-func openStore(dir string) (storage.Storer, error) {
+func openStore(dir string, fsys billy.Filesystem) (storage.Storer, error) {
+	if fsys != nil {
+		return filesystem.NewStorage(fsys, cache.NewObjectLRUDefault()), nil
+	}
 	if !repo.Exists(dir) {
 		return nil, fmt.Errorf("repository not found")
 	}
 	return filesystem.NewStorage(osfs.New(dir), cache.NewObjectLRUDefault()), nil
+}
+
+// repoFSFor returns the billy filesystem for the request's repository directory.
+// If RepoFS is set (custom filesystem), it returns a chrooted view; otherwise nil
+// (caller should use osfs via openStore without fsys).
+func repoFSFor(req Request) billy.Filesystem {
+	if req.RepoFS == nil {
+		return nil
+	}
+	rel, err := filepath.Rel(req.Root, req.Dir)
+	if err != nil {
+		return nil
+	}
+	fs, err := req.RepoFS.Chroot(rel)
+	if err != nil {
+		return nil
+	}
+	return fs
 }
 
 func checkPushPolicy(req Request, info *transport.PreReceiveInfo) error {

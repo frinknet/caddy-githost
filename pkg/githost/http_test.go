@@ -99,7 +99,7 @@ func newTestHandler(t *testing.T, store *access.Store, backend backend.Backend) 
 	return &HTTPHandler{
 		app: &GitHost{
 			Config: config.Config{
-				RepoRoot:   root,
+				RepoRoot:   config.FSPath{Path: root},
 				ConfigRepo: "server-access.git",
 			},
 			store:   store,
@@ -169,7 +169,7 @@ func TestHTTPHandlerInfoRefs(t *testing.T) {
 	if fake.lastReq.Handle != "@alice" {
 		t.Errorf("handle = %q, want @alice", fake.lastReq.Handle)
 	}
-	if want := filepath.Join(h.app.RepoRoot, "acme", "app.git"); fake.lastReq.Dir != want {
+	if want := filepath.Join(h.app.RepoRoot.Path, "acme", "app.git"); fake.lastReq.Dir != want {
 		t.Errorf("dir = %q, want %q", fake.lastReq.Dir, want)
 	}
 }
@@ -252,7 +252,7 @@ func TestHTTPHandlerConfigRepo(t *testing.T) {
 	if !fake.infoRefs {
 		t.Error("config repo info/refs was not served")
 	}
-	if want := filepath.Join(h.app.RepoRoot, "server-access.git"); fake.lastReq.Dir != want {
+	if want := filepath.Join(h.app.RepoRoot.Path, "server-access.git"); fake.lastReq.Dir != want {
 		t.Errorf("dir = %q, want %q", fake.lastReq.Dir, want)
 	}
 

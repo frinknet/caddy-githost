@@ -83,8 +83,28 @@ Equivalent JSON:
 ```
 
 Defaults: `:22`, `/var/lib/githost/repos`, and `/var/caddy/config`.
-`repo_root` and `config_dir` must be absolute. The app creates both directories
-during provisioning.
+`repo_root` and `config_dir` must be absolute paths on the selected filesystem.
+The app creates both directories during provisioning.
+
+Filesystem selection:
+
+Paths may be prefixed with `<fsname>:` to select a Caddy-registered filesystem
+(see the `caddy.fs.*` global option). An unprefixed path uses the default local
+OS filesystem. For example:
+
+```
+{
+    githost {
+        listen_addr :22
+        repo_root myfs:/var/lib/githost/repos
+        config_dir myfs:/var/caddy/config
+    }
+}
+```
+
+When no `fsname:` prefix is given, the path is resolved on the local OS
+filesystem and Caddy creates the directory during provisioning. When a custom
+filesystem is selected, the directory must already exist on that filesystem.
 
 `secret` is optional. When set, the SSH host key is derived from it with scrypt
 and Ed25519 and is never written to disk, so the same secret yields the same
@@ -166,6 +186,8 @@ example.com {
   in the bare repo yet, it is created from `main`.
 - `worktree dir` is the absolute path to the worktree directory. Files served
   by `file_server` (or another file handler) come from this directory.
+  The path may be prefixed with `<fsname>:` to select a Caddy-registered
+  filesystem (same rules as `repo_root` and `config_dir` above).
 
 ### Serving Git over HTTP selectively
 

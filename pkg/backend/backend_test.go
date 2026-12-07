@@ -75,7 +75,7 @@ func TestOpenStore(t *testing.T) {
 	if err := repo.CreateBare(dir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openStore(dir); err != nil {
+	if _, err := openStore(dir, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -83,7 +83,7 @@ func TestOpenStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openStore(missing); err == nil {
+	if _, err := openStore(missing, nil); err == nil {
 		t.Fatal("missing repository should fail to open")
 	}
 }

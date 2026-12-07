@@ -26,10 +26,10 @@ func TestApplyDefaults(t *testing.T) {
 	if g.ListenAddr != config.DefaultListenAddr {
 		t.Errorf("listen_addr = %q, want %q", g.ListenAddr, config.DefaultListenAddr)
 	}
-	if g.RepoRoot != config.DefaultRepoRoot {
-		t.Errorf("repo_root = %q, want %q", g.RepoRoot, config.DefaultRepoRoot)
+	if g.RepoRoot.Path != config.DefaultRepoRoot {
+		t.Errorf("repo_root = %q, want %q", g.RepoRoot.Path, config.DefaultRepoRoot)
 	}
-	if g.ConfigDir != config.DefaultConfigDir {
-		t.Errorf("config_dir = %q, want %q", g.ConfigDir, config.DefaultConfigDir)
+	if g.ConfigDir.Path != config.DefaultConfigDir {
+		t.Errorf("config_dir = %q, want %q", g.ConfigDir.Path, config.DefaultConfigDir)
 	}
 }

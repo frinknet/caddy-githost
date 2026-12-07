@@ -27,11 +27,11 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 	if cfg.ListenAddr != ":2222" {
 		t.Errorf("listen_addr = %q, want %q", cfg.ListenAddr, ":2222")
 	}
-	if cfg.RepoRoot != "/srv/git" {
-		t.Errorf("repo_root = %q, want %q", cfg.RepoRoot, "/srv/git")
+	if cfg.RepoRoot.Path != "/srv/git" {
+		t.Errorf("repo_root = %q, want %q", cfg.RepoRoot.Path, "/srv/git")
 	}
-	if cfg.ConfigDir != "/srv/config" {
-		t.Errorf("config_dir = %q, want %q", cfg.ConfigDir, "/srv/config")
+	if cfg.ConfigDir.Path != "/srv/config" {
+		t.Errorf("config_dir = %q, want %q", cfg.ConfigDir.Path, "/srv/config")
 	}
 	if cfg.ConfigRepo != "acme-config.git" {
 		t.Errorf("config_repo = %q, want %q", cfg.ConfigRepo, "acme-config.git")
@@ -94,8 +94,8 @@ func TestParseGlobalOption(t *testing.T) {
 func TestValidateRejectsRelativeRepoRoot(t *testing.T) {
 	cfg := Config{
 		ListenAddr: ":22",
-		RepoRoot:   "repos",
-		ConfigDir:  DefaultConfigDir,
+		RepoRoot:   FSPath{Path: "repos"},
+		ConfigDir:  FSPath{Path: DefaultConfigDir},
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error for relative repo_root")
@@ -105,8 +105,8 @@ func TestValidateRejectsRelativeRepoRoot(t *testing.T) {
 func TestValidateRejectsBlankSecret(t *testing.T) {
 	cfg := Config{
 		ListenAddr: ":22",
-		RepoRoot:   DefaultRepoRoot,
-		ConfigDir:  DefaultConfigDir,
+		RepoRoot:   FSPath{Path: DefaultRepoRoot},
+		ConfigDir:  FSPath{Path: DefaultConfigDir},
 		ConfigRepo: DefaultConfigRepo,
 		Secret:     "   ",
 	}
@@ -119,8 +119,8 @@ func TestValidateConfigRepo(t *testing.T) {
 	for _, repo := range []string{"infra/config.git", "../x.git", ".git", "server-access"} {
 		cfg := Config{
 			ListenAddr: ":22",
-			RepoRoot:   DefaultRepoRoot,
-			ConfigDir:  DefaultConfigDir,
+			RepoRoot:   FSPath{Path: DefaultRepoRoot},
+			ConfigDir:  FSPath{Path: DefaultConfigDir},
 			ConfigRepo: repo,
 		}
 		if err := cfg.Validate(); err == nil {
@@ -132,8 +132,8 @@ func TestValidateConfigRepo(t *testing.T) {
 func TestValidateRejectsRelativeConfigDir(t *testing.T) {
 	cfg := Config{
 		ListenAddr: ":22",
-		RepoRoot:   DefaultRepoRoot,
-		ConfigDir:  "config",
+		RepoRoot:   FSPath{Path: DefaultRepoRoot},
+		ConfigDir:  FSPath{Path: "config"},
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected error for relative config_dir")
@@ -144,8 +144,8 @@ func TestValidateRejectsInvalidHook(t *testing.T) {
 	for _, hook := range []string{"not a url", "ftp://localhost/hook", "http:///hook"} {
 		cfg := Config{
 			ListenAddr: ":22",
-			RepoRoot:   DefaultRepoRoot,
-			ConfigDir:  DefaultConfigDir,
+			RepoRoot:   FSPath{Path: DefaultRepoRoot},
+			ConfigDir:  FSPath{Path: DefaultConfigDir},
 			ConfigRepo: DefaultConfigRepo,
 			Hooks:      []string{hook},
 		}
@@ -162,11 +162,11 @@ func TestApplyDefaults(t *testing.T) {
 	if cfg.ListenAddr != DefaultListenAddr {
 		t.Errorf("listen_addr = %q, want %q", cfg.ListenAddr, DefaultListenAddr)
 	}
-	if cfg.RepoRoot != DefaultRepoRoot {
-		t.Errorf("repo_root = %q, want %q", cfg.RepoRoot, DefaultRepoRoot)
+	if cfg.RepoRoot.Path != DefaultRepoRoot {
+		t.Errorf("repo_root = %q, want %q", cfg.RepoRoot.Path, DefaultRepoRoot)
 	}
-	if cfg.ConfigDir != DefaultConfigDir {
-		t.Errorf("config_dir = %q, want %q", cfg.ConfigDir, DefaultConfigDir)
+	if cfg.ConfigDir.Path != DefaultConfigDir {
+		t.Errorf("config_dir = %q, want %q", cfg.ConfigDir.Path, DefaultConfigDir)
 	}
 	if cfg.ConfigRepo != DefaultConfigRepo {
 		t.Errorf("config_repo = %q, want %q", cfg.ConfigRepo, DefaultConfigRepo)

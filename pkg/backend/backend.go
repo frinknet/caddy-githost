@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 
+	"github.com/go-git/go-billy/v6"
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 )
@@ -11,8 +12,11 @@ import (
 type Request struct {
 	Repo        repo.Repo
 	Root        string
+	RepoFS      billy.Filesystem
 	Dir         string
+	DirFS       billy.Filesystem
 	ConfigDir   string
+	ConfigFS    billy.Filesystem
 	Handle      string
 	Role        access.Role
 	GitProtocol string
@@ -26,10 +30,12 @@ type Request struct {
 // RepoPath is the bare repository path relative to repo root (e.g., "org/repo.git").
 // Branch is the branch name to track.
 // Dir is the absolute path to the worktree directory.
+// FS is the resolved billy filesystem for the worktree directory (resolved at provision time).
 type WorktreeConfig struct {
 	RepoPath string
 	Branch   string
 	Dir      string
+	FS       billy.Filesystem
 }
 
 type Backend interface {

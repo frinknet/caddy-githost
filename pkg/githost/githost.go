@@ -2,6 +2,7 @@ package githost
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	gossh "golang.org/x/crypto/ssh"
 
+	"github.com/go-git/go-billy/v6"
+	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
 	"github.com/frinknet/caddy-githost/pkg/config"
@@ -27,6 +30,8 @@ type GitHost struct {
 	store     *access.Store
 	backend   backend.Backend
 	worktrees []backend.WorktreeConfig
+	repoFS    billy.Filesystem
+	configFS  billy.Filesystem
 }
 
 func (GitHost) CaddyModule() caddy.ModuleInfo {
@@ -41,17 +46,46 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 	if err := g.Validate(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(g.RepoRoot, 0o755); err != nil {
-		return err
+
+	// Resolve filesystems from Caddy's filesystem registry.
+	var repoFS billy.Filesystem
+	if g.RepoRoot.FSName == "" {
+		// Default OS filesystem: use osfs directly for read-write access.
+		repoFS = osfs.New(g.RepoRoot.Path)
+	} else {
+		fsys, err := g.resolveFS(ctx, g.RepoRoot.FSName, g.RepoRoot.Path)
+		if err != nil {
+			return err
+		}
+		repoFS = backend.NewIOFSAdapter(fsys)
 	}
-	if err := os.MkdirAll(g.ConfigDir, 0o755); err != nil {
-		return err
+	var configFS billy.Filesystem
+	if g.ConfigDir.FSName == "" {
+		configFS = osfs.New(g.ConfigDir.Path)
+	} else {
+		fsys, err := g.resolveFS(ctx, g.ConfigDir.FSName, g.ConfigDir.Path)
+		if err != nil {
+			return err
+		}
+		configFS = backend.NewIOFSAdapter(fsys)
 	}
-	if err := backend.SyncWorktree(filepath.Join(g.RepoRoot, g.ConfigRepo), g.ConfigDir); err != nil {
-		return err
+	g.repoFS = repoFS
+	g.configFS = configFS
+
+	// Create directories only for the default OS filesystem.
+	// Custom filesystems are assumed to already exist at the given path.
+	if g.RepoRoot.FSName == "" {
+		if err := os.MkdirAll(g.RepoRoot.Path, 0o755); err != nil {
+			return err
+		}
+	}
+	if g.ConfigDir.FSName == "" {
+		if err := os.MkdirAll(g.ConfigDir.Path, 0o755); err != nil {
+			return err
+		}
 	}
 
-	store, err := access.Open(g.ConfigDir)
+	store, err := access.Open(g.ConfigDir.Path)
 	if err != nil {
 		return err
 	}
@@ -69,9 +103,11 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 
 	g.server = transport.NewServer(transport.Options{
 		ListenAddr: g.ListenAddr,
-		RepoRoot:   g.RepoRoot,
+		RepoRoot:   g.RepoRoot.Path,
+		RepoFS:     g.repoFS,
 		ConfigRepo: g.ConfigRepo,
-		ConfigDir:  g.ConfigDir,
+		ConfigDir:  g.ConfigDir.Path,
+		ConfigFS:   g.configFS,
 		Store:      g.store,
 		Backend:    g.backend,
 		HostKey:    hostKey,
@@ -80,6 +116,24 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 		Worktrees:  g.worktrees,
 	})
 	return nil
+}
+
+// resolveFS returns the io/fs.FS for the given filesystem name and path.
+// An empty fsName uses the default filesystem. For non-default filesystems,
+// the path must already exist.
+func (g *GitHost) resolveFS(ctx caddy.Context, fsName, path string) (fs.FS, error) {
+	if fsName != "" {
+		fsys, ok := ctx.FileSystems().Get(fsName)
+		if !ok {
+			return nil, fmt.Errorf("githost: filesystem %q not found", fsName)
+		}
+		// For non-default filesystems, verify the path exists.
+		if _, err := fs.Stat(fsys, path); err != nil {
+			return nil, fmt.Errorf("githost: directory %q does not exist on filesystem %q: %w", path, fsName, err)
+		}
+		return fsys, nil
+	}
+	return ctx.FileSystems().Default(), nil
 }
 
 func (g *GitHost) Start() error {

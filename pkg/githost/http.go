@@ -2,6 +2,8 @@ package githost
 
 import (
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -10,8 +12,11 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/go-git/go-billy/v6"
+	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
+	"github.com/frinknet/caddy-githost/pkg/config"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 )
 
@@ -72,6 +77,23 @@ func (h *HTTPHandler) Provision(ctx caddy.Context) error {
 	}
 	h.app = g
 	if h.worktree != nil {
+		// Resolve the worktree directory's filesystem from Caddy's registry.
+		fsName, dirPath := config.ParseFSPath(h.worktree.Dir)
+		var fsys billy.Filesystem
+		if fsName == "" {
+			// Default OS filesystem: use osfs directly for read-write access.
+			fsys = osfs.New(dirPath)
+		} else {
+			var ok bool
+			var ifs fs.FS
+			ifs, ok = ctx.FileSystems().Get(fsName)
+			if !ok {
+				return fmt.Errorf("githost: filesystem %q not found", fsName)
+			}
+			fsys = backend.NewIOFSAdapter(ifs)
+		}
+		h.worktree.FS = fsys
+		h.worktree.Dir = dirPath
 		if err := g.RegisterWorktree(*h.worktree); err != nil {
 			return err
 		}
@@ -252,8 +274,8 @@ func (h *HTTPHandler) requestFor(r *http.Request, handle, repoPath string) (back
 		if handle == "" || !snap.IsAdmin(handle) {
 			return req, caddyhttp.Error(http.StatusForbidden, errors.New("githost: config repository requires admin"))
 		}
-		req.Root = h.app.RepoRoot
-		req.Dir = filepath.Join(h.app.RepoRoot, h.app.ConfigRepo)
+		req.Root = h.app.RepoRoot.Path
+		req.Dir = filepath.Join(h.app.RepoRoot.Path, h.app.ConfigRepo)
 		req.Admin = true
 		req.Access = h.app.store
 		if !repo.Exists(req.Dir) {
@@ -281,12 +303,12 @@ func (h *HTTPHandler) requestFor(r *http.Request, handle, repoPath string) (back
 		req.Role = role
 	}
 
-	dir, err := rp.Dir(h.app.RepoRoot)
+	dir, err := rp.Dir(h.app.RepoRoot.Path)
 	if err != nil {
 		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
 	}
 	req.Repo = rp
-	req.Root = h.app.RepoRoot
+	req.Root = h.app.RepoRoot.Path
 	req.Dir = dir
 	if !repo.Exists(req.Dir) {
 		return req, caddyhttp.Error(http.StatusNotFound, errors.New("githost: repository not found"))
