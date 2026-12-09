@@ -17,8 +17,8 @@ import (
 	"github.com/go-git/go-git/v6"
 	"github.com/go-git/go-git/v6/plumbing/client"
 	"github.com/go-git/go-git/v6/plumbing/transport/ssh"
-	gossh "golang.org/x/crypto/ssh"
 	"go.uber.org/zap"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 // mirrorState tracks consecutive fetch failures for a single mirror.
@@ -37,6 +37,10 @@ type Fetcher struct {
 	states   map[string]*mirrorState // keyed by mirror URL
 	stop     chan struct{}
 	wg       sync.WaitGroup
+	// OnPurgeRepo, if set, is called for each cached repo path purged when
+	// retain is exceeded. Used by the githost app to also remove worktrees
+	// tracking purged repos so access is fully revoked.
+	OnPurgeRepo func(repoPath string)
 }
 
 // New creates a mirror fetcher for the given mirrors under repoRoot.
@@ -207,6 +211,9 @@ func (f *Fetcher) purgeRepos(m *config.Mirror) error {
 				zap.String("url", m.URL),
 				zap.String("repo", repoPath),
 				zap.Duration("retain", m.RetainDuration))
+			if f.OnPurgeRepo != nil {
+				f.OnPurgeRepo(repoPath)
+			}
 		}
 	}
 	return nil

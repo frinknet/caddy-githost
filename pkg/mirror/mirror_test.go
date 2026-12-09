@@ -1,10 +1,14 @@
 package mirror
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/frinknet/caddy-githost/pkg/config"
+	"github.com/frinknet/caddy-githost/pkg/repo"
+	"go.uber.org/zap"
 )
 
 func TestMatch(t *testing.T) {
@@ -55,5 +59,56 @@ func TestNewPreservesMirrors(t *testing.T) {
 	}
 	if len(f.mirrors) != 1 || f.mirrors[0].PollInterval != 5*time.Minute {
 		t.Errorf("mirrors not preserved: %#v", f.mirrors)
+	}
+}
+
+func TestPurgeReposRemovesMatchingReposAndCallsOnPurgeRepo(t *testing.T) {
+	root := t.TempDir()
+	mustDir := func(rel string) {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+	}
+	mustDir("acme/app.git")
+	mustDir("acme/tools.git")
+	mustDir("other/app.git")
+	// non-.git dirs are ignored
+	mustDir("acme/notagit")
+
+	var purged []string
+	f := &Fetcher{
+		repoRoot: root,
+		logger:   zap.NewNop(),
+		OnPurgeRepo: func(repoPath string) {
+			purged = append(purged, repoPath)
+		},
+	}
+	m := &config.Mirror{URL: "git@github.com:acme", Repos: []string{"acme/*"}}
+	if err := f.purgeRepos(m); err != nil {
+		t.Fatalf("purgeRepos: %v", err)
+	}
+
+	if len(purged) != 2 {
+		t.Fatalf("OnPurgeRepo called %d times, want 2: %v", len(purged), purged)
+	}
+	have := map[string]bool{}
+	for _, p := range purged {
+		have[p] = true
+	}
+	if !have["acme/app.git"] || !have["acme/tools.git"] {
+		t.Errorf("OnPurgeRepo repos = %v, want acme/app.git and acme/tools.git", purged)
+	}
+
+	if repo.Exists(filepath.Join(root, "acme", "app.git")) {
+		t.Error("acme/app.git not removed")
+	}
+	if repo.Exists(filepath.Join(root, "acme", "tools.git")) {
+		t.Error("acme/tools.git not removed")
+	}
+	if !repo.Exists(filepath.Join(root, "other", "app.git")) {
+		t.Error("other/app.git was removed but does not match acme/*")
+	}
+	if !repo.Exists(filepath.Join(root, "acme", "notagit")) {
+		t.Error("acme/notagit was removed but does not end in .git")
 	}
 }

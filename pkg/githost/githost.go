@@ -18,6 +18,7 @@ import (
 	"github.com/frinknet/caddy-githost/pkg/transport"
 	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/osfs"
+	"go.uber.org/zap"
 )
 
 const hostKeyPath = "githost/ssh_host_ed25519"
@@ -36,6 +37,7 @@ type GitHost struct {
 	worktrees []backend.WorktreeConfig
 	repoFS    billy.Filesystem
 	configFS  billy.Filesystem
+	logger    *zap.Logger
 }
 
 func (GitHost) CaddyModule() caddy.ModuleInfo {
@@ -47,6 +49,7 @@ func (GitHost) CaddyModule() caddy.ModuleInfo {
 
 func (g *GitHost) Provision(ctx caddy.Context) error {
 	g.startCtx = ctx
+	g.logger = ctx.Logger()
 	g.ApplyDefaults()
 	if err := g.Validate(); err != nil {
 		return err
@@ -107,6 +110,9 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 	}
 
 	g.fetcher = mirror.New(ctx.Logger(), g.RepoRoot.Path, g.Mirrors)
+	g.fetcher.OnPurgeRepo = func(repoPath string) {
+		g.purgeWorktrees(repoPath)
+	}
 	g.server = transport.NewServer(transport.Options{
 		ListenAddr:  g.ListenAddr,
 		RepoRoot:    g.RepoRoot.Path,
@@ -190,6 +196,28 @@ func (g *GitHost) RegisterWorktree(cfg backend.WorktreeConfig) error {
 	}
 	g.worktrees = append(g.worktrees, cfg)
 	return nil
+}
+
+// purgeWorktrees removes the worktree directories of every registered
+// worktree tracking repoPath. It is invoked by the mirror fetcher when retain
+// expires a cached repo, so revoking the repo also revokes the worktree that
+// serves it.
+func (g *GitHost) purgeWorktrees(repoPath string) {
+	for _, wc := range g.worktrees {
+		if wc.RepoPath != repoPath {
+			continue
+		}
+		if err := os.RemoveAll(wc.Dir); err != nil {
+			g.logger.Error("worktree purge failed",
+				zap.String("repo", repoPath),
+				zap.String("dir", wc.Dir),
+				zap.Error(err))
+			continue
+		}
+		g.logger.Info("worktree purged after retain timeout",
+			zap.String("repo", repoPath),
+			zap.String("dir", wc.Dir))
+	}
 }
 
 var (

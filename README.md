@@ -216,8 +216,9 @@ githost {
 - `every` is a Go duration (e.g. `5m`, `1h`) controlling how often cached
   repos are re-fetched from upstream. Defaults to `5m`.
 - `retain` is a Go duration (e.g. `5h`, `24h`). If set, cached repos whose
-  fetches fail continuously for longer than this are purged from `repo_root`.
-  A successful fetch resets the clock. Disabled by default.
+  fetches fail continuously for longer than this are purged from `repo_root`,
+  and any worktree tracking a purged repo is removed as well so access is
+  fully revoked. A successful fetch resets the clock. Disabled by default.
 - `readonly` — present rejects local pushes to mirrored repos. Absent (default) allows local pushes.
 
 ### HTTP handler
