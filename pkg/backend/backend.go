@@ -4,9 +4,10 @@ import (
 	"context"
 	"io"
 
-	"github.com/go-git/go-billy/v6"
 	"github.com/frinknet/caddy-githost/pkg/access"
+	"github.com/frinknet/caddy-githost/pkg/config"
 	"github.com/frinknet/caddy-githost/pkg/repo"
+	"github.com/go-git/go-billy/v6"
 )
 
 type Request struct {
@@ -22,7 +23,8 @@ type Request struct {
 	GitProtocol string
 	Admin       bool
 	Access      *access.Store
-	Hooks       []string
+	HookRules   []config.Rule
+	FilterRules []config.Rule
 	Worktrees   []WorktreeConfig
 }
 

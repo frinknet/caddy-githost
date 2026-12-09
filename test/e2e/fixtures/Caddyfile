@@ -5,8 +5,21 @@
 		config_dir /srv/config
 		config_repo githost-config.git
 		secret e2e test phrase
-		hook http://host.docker.internal:{$E2E_HOOK_PORT:18080}/hook/one
-		hook http://host.docker.internal:{$E2E_HOOK_PORT:18080}/hook/two
+		hook {
+			repos *.git
+			files *
+			url http://host.docker.internal:{$E2E_HOOK_PORT:18080}/hook/one
+		}
+		hook {
+			repos *.git
+			files *
+			url http://host.docker.internal:{$E2E_HOOK_PORT:18080}/hook/two
+		}
+		filter {
+			repos *.git
+			files README
+			url http://host.docker.internal:{$E2E_FILTER_PORT:18081}/filter
+		}
 	}
 
 	admin 127.0.0.1:2019

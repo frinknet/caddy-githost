@@ -18,12 +18,23 @@ const (
 var configRepoPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.git$`)
 
 type Config struct {
-	ListenAddr string   `json:"listen_addr,omitempty"`
-	RepoRoot   FSPath   `json:"repo_root,omitempty"`
-	ConfigDir  FSPath   `json:"config_dir,omitempty"`
-	ConfigRepo string   `json:"config_repo,omitempty"`
-	Secret     string   `json:"secret,omitempty"`
-	Hooks      []string `json:"hook,omitempty"`
+	ListenAddr string `json:"listen_addr,omitempty"`
+	RepoRoot   FSPath `json:"repo_root,omitempty"`
+	ConfigDir  FSPath `json:"config_dir,omitempty"`
+	ConfigRepo string `json:"config_repo,omitempty"`
+	Secret     string `json:"secret,omitempty"`
+	Hooks      []Rule `json:"hook,omitempty"`
+	Filters    []Rule `json:"filter,omitempty"`
+}
+
+// Rule matches repositories and files by glob and sends them to a URL.
+// Repos, Files, Refs, and Handles default to ["*"] (match everything) when empty.
+type Rule struct {
+	Repos   []string `json:"repos,omitempty"`
+	Files   []string `json:"files,omitempty"`
+	Refs    []string `json:"refs,omitempty"`
+	Handles []string `json:"handles,omitempty"`
+	URL     string   `json:"url"`
 }
 
 func (c *Config) ApplyDefaults() {
@@ -67,9 +78,15 @@ func (c Config) Validate() error {
 		return fmt.Errorf("githost: secret must not be blank")
 	}
 	for _, hook := range c.Hooks {
-		u, err := url.Parse(hook)
+		u, err := url.Parse(hook.URL)
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return fmt.Errorf("githost: hook must be an http(s) URL: %q", hook)
+			return fmt.Errorf("githost: hook url must be an http(s) URL: %q", hook.URL)
+		}
+	}
+	for _, filter := range c.Filters {
+		u, err := url.Parse(filter.URL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("githost: filter url must be an http(s) URL: %q", filter.URL)
 		}
 	}
 	return nil

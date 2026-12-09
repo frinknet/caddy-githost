@@ -12,12 +12,12 @@ import (
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/go-git/go-billy/v6"
-	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
 	"github.com/frinknet/caddy-githost/pkg/config"
 	"github.com/frinknet/caddy-githost/pkg/repo"
+	"github.com/go-git/go-billy/v6"
+	"github.com/go-git/go-billy/v6/osfs"
 )
 
 func init() {

@@ -11,7 +11,8 @@ import (
 	"sync"
 
 	"github.com/frinknet/caddy-githost/pkg/access"
-	"github.com/frinknet/caddy-githost/pkg/hook"
+	"github.com/frinknet/caddy-githost/pkg/config"
+	"github.com/frinknet/caddy-githost/pkg/filter"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/osfs"
@@ -21,10 +22,10 @@ import (
 	"github.com/go-git/go-git/v6/plumbing/object"
 	"github.com/go-git/go-git/v6/plumbing/protocol/packp"
 	"github.com/go-git/go-git/v6/plumbing/transport"
-	xworktree "github.com/go-git/go-git/v6/x/plumbing/worktree"
 	"github.com/go-git/go-git/v6/storage"
 	"github.com/go-git/go-git/v6/storage/filesystem"
 	"github.com/go-git/go-git/v6/utils/ioutil"
+	xworktree "github.com/go-git/go-git/v6/x/plumbing/worktree"
 	"go.uber.org/zap"
 )
 
@@ -131,7 +132,16 @@ func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, s
 					}
 					remove, err := checkDeletion(req, info)
 					deleteRepo = remove && err == nil
-					return err
+					if err != nil {
+						return err
+					}
+
+					// Run filter checks on proposed files before refs move.
+					// Any non-200 response aborts the push.
+					if err := checkFilters(ctx, b.logger, info.Storer, req.FilterRules, req.Repo.String(), req.Handle, info.Commands); err != nil {
+						return err
+					}
+					return nil
 				},
 				PostReceive: func(_ context.Context, info *transport.PostReceiveInfo) error {
 					pushedBranches = affectedBranches(info.Commands)
@@ -172,6 +182,25 @@ func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, s
 							}
 						}
 					}
+
+					// Fire hook notifications for matching files (best effort).
+					var hookChanges []filter.FileChange
+					for _, cmd := range info.Commands {
+						if err := walkCommitFiles(st, cmd, func(file *object.File) error {
+							contents, _ := file.Contents()
+							hookChanges = append(hookChanges, filter.FileChange{
+								Repo:    req.Repo.String(),
+								File:    file.Name,
+								Ref:     cmd.Name.String(),
+								Handle:  req.Handle,
+								Content: contents,
+							})
+							return nil
+						}); err != nil {
+							b.logger.Error("hook walk failed", zap.Error(err))
+						}
+					}
+					filter.Notify(ctx, b.logger, req.HookRules, hookChanges)
 					return nil
 				},
 			},
@@ -187,12 +216,57 @@ func (b *GoGit) ReceivePack(ctx context.Context, req Request, stdin io.Reader, s
 			return err
 		}
 	}
-	repoName := req.Repo.String()
-	if req.Admin {
-		repoName = filepath.Base(req.Dir)
-	}
-	hook.Fire(context.WithoutCancel(ctx), b.logger, req.Hooks, repoName, pushedBranches)
 	return nil
+}
+
+// checkFilters collects all proposed file changes and posts them in a single
+// batch per matching filter endpoint. Any non-200 response aborts the push
+// before refs move.
+func checkFilters(ctx context.Context, logger *zap.Logger, st storage.Storer, rules []config.Rule, repo, handle string, commands []*packp.Command) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	var changes []filter.FileChange
+	for _, cmd := range commands {
+		if err := walkCommitFiles(st, cmd, func(file *object.File) error {
+			contents, err := file.Contents()
+			if err != nil {
+				return err
+			}
+			change := filter.FileChange{
+				Repo:    repo,
+				File:    file.Name,
+				Ref:     cmd.Name.String(),
+				Handle:  handle,
+				Content: contents,
+			}
+			changes = append(changes, change)
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return filter.Check(ctx, logger, rules, changes)
+}
+
+// walkCommitFiles calls fn for each file in the commit referenced by cmd.
+// Delete commands and non-branch refs are skipped.
+func walkCommitFiles(st storage.Storer, cmd *packp.Command, fn func(*object.File) error) error {
+	if cmd.Action() == packp.Delete {
+		return nil
+	}
+	if !strings.HasPrefix(string(cmd.Name), "refs/heads/") {
+		return nil
+	}
+	commit, err := object.GetCommit(st, cmd.New)
+	if err != nil {
+		return err
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return err
+	}
+	return tree.Files().ForEach(fn)
 }
 
 func affectedBranches(commands []*packp.Command) []string {

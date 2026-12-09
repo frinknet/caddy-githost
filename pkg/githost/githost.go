@@ -10,12 +10,12 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	gossh "golang.org/x/crypto/ssh"
 
-	"github.com/go-git/go-billy/v6"
-	"github.com/go-git/go-billy/v6/osfs"
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
 	"github.com/frinknet/caddy-githost/pkg/config"
 	"github.com/frinknet/caddy-githost/pkg/transport"
+	"github.com/go-git/go-billy/v6"
+	"github.com/go-git/go-billy/v6/osfs"
 )
 
 const hostKeyPath = "githost/ssh_host_ed25519"
@@ -102,18 +102,19 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 	}
 
 	g.server = transport.NewServer(transport.Options{
-		ListenAddr: g.ListenAddr,
-		RepoRoot:   g.RepoRoot.Path,
-		RepoFS:     g.repoFS,
-		ConfigRepo: g.ConfigRepo,
-		ConfigDir:  g.ConfigDir.Path,
-		ConfigFS:   g.configFS,
-		Store:      g.store,
-		Backend:    g.backend,
-		HostKey:    hostKey,
-		Hooks:      g.Hooks,
-		Logger:     ctx.Logger(),
-		Worktrees:  g.worktrees,
+		ListenAddr:  g.ListenAddr,
+		RepoRoot:    g.RepoRoot.Path,
+		RepoFS:      g.repoFS,
+		ConfigRepo:  g.ConfigRepo,
+		ConfigDir:   g.ConfigDir.Path,
+		ConfigFS:    g.configFS,
+		Store:       g.store,
+		Backend:     g.backend,
+		HostKey:     hostKey,
+		HookRules:   g.Hooks,
+		FilterRules: g.Filters,
+		Logger:      ctx.Logger(),
+		Worktrees:   g.worktrees,
 	})
 	return nil
 }

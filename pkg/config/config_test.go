@@ -39,7 +39,7 @@ func TestUnmarshalCaddyfile(t *testing.T) {
 	if cfg.Secret != "correct horse battery staple" {
 		t.Errorf("secret = %q", cfg.Secret)
 	}
-	if len(cfg.Hooks) != 2 || cfg.Hooks[0] != "http://localhost:8080/hook/one" || cfg.Hooks[1] != "https://localhost:8443/hook/two" {
+	if len(cfg.Hooks) != 2 || cfg.Hooks[0].URL != "http://localhost:8080/hook/one" || cfg.Hooks[1].URL != "https://localhost:8443/hook/two" {
 		t.Errorf("hooks = %#v", cfg.Hooks)
 	}
 }
@@ -147,7 +147,7 @@ func TestValidateRejectsInvalidHook(t *testing.T) {
 			RepoRoot:   FSPath{Path: DefaultRepoRoot},
 			ConfigDir:  FSPath{Path: DefaultConfigDir},
 			ConfigRepo: DefaultConfigRepo,
-			Hooks:      []string{hook},
+			Hooks:      []Rule{{URL: hook}},
 		}
 		if err := cfg.Validate(); err == nil {
 			t.Errorf("hook %q should fail validation", hook)
@@ -170,5 +170,67 @@ func TestApplyDefaults(t *testing.T) {
 	}
 	if cfg.ConfigRepo != DefaultConfigRepo {
 		t.Errorf("config_repo = %q, want %q", cfg.ConfigRepo, DefaultConfigRepo)
+	}
+}
+
+func TestUnmarshalCaddyfileBlockForm(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`githost {
+		hook {
+			repos *.git acme/*
+			files *
+			url http://localhost:18080/hook
+		}
+		filter {
+			repos server-access.git
+			files users admins
+			url http://localhost:18081/filter
+		}
+	}`)
+
+	var cfg Config
+	if err := cfg.UnmarshalCaddyfile(d); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(cfg.Hooks) != 1 || cfg.Hooks[0].URL != "http://localhost:18080/hook" {
+		t.Fatalf("hooks = %#v", cfg.Hooks)
+	}
+	if len(cfg.Hooks[0].Repos) != 2 || cfg.Hooks[0].Repos[0] != "*.git" || cfg.Hooks[0].Repos[1] != "acme/*" {
+		t.Errorf("hook repos = %#v", cfg.Hooks[0].Repos)
+	}
+	if len(cfg.Hooks[0].Files) != 1 || cfg.Hooks[0].Files[0] != "*" {
+		t.Errorf("hook files = %#v", cfg.Hooks[0].Files)
+	}
+
+	if len(cfg.Filters) != 1 || cfg.Filters[0].URL != "http://localhost:18081/filter" {
+		t.Fatalf("filters = %#v", cfg.Filters)
+	}
+	if len(cfg.Filters[0].Repos) != 1 || cfg.Filters[0].Repos[0] != "server-access.git" {
+		t.Errorf("filter repos = %#v", cfg.Filters[0].Repos)
+	}
+	if len(cfg.Filters[0].Files) != 2 || cfg.Filters[0].Files[0] != "users" || cfg.Filters[0].Files[1] != "admins" {
+		t.Errorf("filter files = %#v", cfg.Filters[0].Files)
+	}
+}
+
+func TestUnmarshalCaddyfileSimpleForm(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`githost {
+		hook http://localhost:18080/hook
+		filter http://localhost:18081/filter
+	}`)
+
+	var cfg Config
+	if err := cfg.UnmarshalCaddyfile(d); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(cfg.Hooks) != 1 || cfg.Hooks[0].URL != "http://localhost:18080/hook" {
+		t.Fatalf("hooks = %#v", cfg.Hooks)
+	}
+	if len(cfg.Hooks[0].Repos) != 1 || cfg.Hooks[0].Repos[0] != "*" {
+		t.Errorf("hook repos default = %#v", cfg.Hooks[0].Repos)
+	}
+	if len(cfg.Filters) != 1 || cfg.Filters[0].URL != "http://localhost:18081/filter" {
+		t.Fatalf("filters = %#v", cfg.Filters)
 	}
 }

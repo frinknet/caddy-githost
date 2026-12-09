@@ -9,11 +9,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/go-git/go-billy/v6"
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
+	"github.com/frinknet/caddy-githost/pkg/config"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 	"github.com/gliderlabs/ssh"
+	"github.com/go-git/go-billy/v6"
 	"go.uber.org/zap"
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -24,35 +25,37 @@ const (
 )
 
 type Options struct {
-	ListenAddr string
-	RepoRoot   string
-	RepoFS     billy.Filesystem
-	ConfigRepo string
-	ConfigDir  string
-	ConfigFS   billy.Filesystem
-	Store      *access.Store
-	Backend    backend.Backend
-	HostKey    gossh.Signer
-	Hooks      []string
-	Logger     *zap.Logger
-	Worktrees  []backend.WorktreeConfig
+	ListenAddr  string
+	RepoRoot    string
+	RepoFS      billy.Filesystem
+	ConfigRepo  string
+	ConfigDir   string
+	ConfigFS    billy.Filesystem
+	Store       *access.Store
+	Backend     backend.Backend
+	HostKey     gossh.Signer
+	HookRules   []config.Rule
+	FilterRules []config.Rule
+	Logger      *zap.Logger
+	Worktrees   []backend.WorktreeConfig
 }
 
 type Server struct {
-	addr       string
-	repoRoot   string
-	repoFS     billy.Filesystem
-	configRepo string
-	configDir  string
-	configFS   billy.Filesystem
-	store      *access.Store
-	backend    backend.Backend
-	hooks      []string
-	logger     *zap.Logger
-	worktrees  []backend.WorktreeConfig
-	srv        *ssh.Server
-	ln         net.Listener
-	wg         sync.WaitGroup
+	addr        string
+	repoRoot    string
+	repoFS      billy.Filesystem
+	configRepo  string
+	configDir   string
+	configFS    billy.Filesystem
+	store       *access.Store
+	backend     backend.Backend
+	hookRules   []config.Rule
+	filterRules []config.Rule
+	logger      *zap.Logger
+	worktrees   []backend.WorktreeConfig
+	srv         *ssh.Server
+	ln          net.Listener
+	wg          sync.WaitGroup
 }
 
 func NewServer(opts Options) *Server {
@@ -61,17 +64,18 @@ func NewServer(opts Options) *Server {
 		configRepo = defaultConfigRepo
 	}
 	s := &Server{
-		addr:       opts.ListenAddr,
-		repoRoot:   opts.RepoRoot,
-		repoFS:     opts.RepoFS,
-		configRepo: configRepo,
-		configDir:  opts.ConfigDir,
-		configFS:   opts.ConfigFS,
-		store:      opts.Store,
-		backend:    opts.Backend,
-		hooks:      opts.Hooks,
-		logger:     opts.Logger,
-		worktrees:  opts.Worktrees,
+		addr:        opts.ListenAddr,
+		repoRoot:    opts.RepoRoot,
+		repoFS:      opts.RepoFS,
+		configRepo:  configRepo,
+		configDir:   opts.ConfigDir,
+		configFS:    opts.ConfigFS,
+		store:       opts.Store,
+		backend:     opts.Backend,
+		hookRules:   opts.HookRules,
+		filterRules: opts.FilterRules,
+		logger:      opts.Logger,
+		worktrees:   opts.Worktrees,
 	}
 	s.srv = &ssh.Server{
 		Addr:             opts.ListenAddr,
@@ -164,7 +168,7 @@ func (s *Server) handleSession(sess ssh.Session) {
 		return
 	}
 
-	req := backend.Request{Repo: r, Root: s.repoRoot, RepoFS: s.repoFS, Dir: dir, Handle: handle, Role: role, GitProtocol: gitProtocolEnv(sess.Environ()), Hooks: s.hooks, Worktrees: s.worktrees}
+	req := backend.Request{Repo: r, Root: s.repoRoot, RepoFS: s.repoFS, Dir: dir, Handle: handle, Role: role, GitProtocol: gitProtocolEnv(sess.Environ()), HookRules: s.hookRules, FilterRules: s.filterRules, Worktrees: s.worktrees}
 	switch action {
 	case actionUploadPack:
 		if !role.CanRead() {
@@ -230,7 +234,8 @@ func (s *Server) handleAdmin(sess ssh.Session, handle string, act action) {
 		GitProtocol: gitProtocolEnv(sess.Environ()),
 		Admin:       true,
 		Access:      s.store,
-		Hooks:       s.hooks,
+		HookRules:   s.hookRules,
+		FilterRules: s.filterRules,
 		Worktrees:   s.worktrees,
 	}
 	var err error

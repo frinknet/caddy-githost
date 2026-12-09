@@ -51,8 +51,20 @@ Caddyfile:
 		config_dir /etc/caddy/githost
 		config_repo server-access.git
 		secret "correct horse battery staple"
-		hook http://localhost:8080/gitops
-		hook http://localhost:8081/audit
+
+		# Block form: match only specific repos and files
+		hook {
+			repos  *.git
+			files  *
+			url http://localhost:8080/gitops
+		}
+
+		# Block form: match only specific repos and files
+		filter {
+			repos  server-access.git
+			files  users admins
+			url http://localhost:8081/filter
+		}
 	}
 }
 
@@ -74,8 +86,11 @@ Equivalent JSON:
       "config_repo": "server-access.git",
       "secret": "correct horse battery staple",
       "hook": [
-        "http://localhost:8080/gitops",
-        "http://localhost:8081/audit"
+        { "repos": ["*.git"], "files": ["*"], "url": "http://localhost:8080/gitops" },
+        { "repos": ["acme/*"], "files": ["*"], "url": "http://localhost:8081/audit" }
+      ],
+      "filter": [
+        { "repos": ["server-access.git"], "files": ["users", "admins"], "url": "http://localhost:8081/filter" }
       ]
     }
   }
@@ -116,11 +131,50 @@ in Caddy storage instead.
 tree. It defaults to `server-access.git`, must be a single path component, and
 may omit the `.git` suffix. Admins reach it as `ssh://git@host/<config_repo>`.
 
-`hook` may appear multiple times. After a successful SSH push updates refs, each
-URL is called with `GET` and query variables `repo` (`<org>/<name>.git`) and
-`branches` (comma-separated short branch names; a deletion is `:branch`). Hooks
-are best effort: a request error, timeout, or non-2xx response is logged and the
-push still succeeds. Config-repository pushes run hooks after the access sync.
+`hook` and `filter` may each appear multiple times. Both support a simple form
+and a block form:
+
+**Simple form** — matches every repository and file:
+
+```caddyfile
+githost {
+    hook  http://localhost:18080/hook
+    filter http://localhost:18081/filter
+}
+```
+
+**Block form** — match only repositories and files whose paths match the globs:
+
+```caddyfile
+githost {
+    hook {
+        repos  *.git acme/*
+        files  *
+        url http://localhost:18080/hook
+    }
+    filter {
+        repos  server-access.git
+        files  users admins
+        url http://localhost:18081/filter
+    }
+}
+```
+
+A file is sent to a URL when its repository matches any `repos` glob and
+its path matches any `files` glob. `*` matches any characters including `/`, so
+`*.git` matches `acme/app.git`. Empty `repos` or `files` match everything.
+
+`hook` fires `POST` with the file body as the request body and `?repo=`, `?file=`,
+`?ref=`, and `?handle=` query variables after a successful push. It is best
+effort: a request error, timeout, or non-2xx response is logged and the push
+still succeeds.
+
+`filter` fires `POST` with the same payload before refs are updated. It is
+blocking: any non-2xx response aborts the push and returns the response body to
+the git client as the error. No refs are moved until all matching filters return
+200.
+
+Config-repository pushes run hooks and filters after the access sync.
 
 ### HTTP handler
 
@@ -424,13 +478,13 @@ org is denied.
 
 | Path | Purpose |
 | --- | --- |
-| `githost.go` | Root Go file. Holds the `package` clause and blank imports of `pkg/config` and `pkg/githost`. |
+| `githost.go` | Root Go file. Holds the `package` clause and blank imports of `pkg/backend`, `pkg/config`, and `pkg/githost`. |
 | `pkg/config/` | `Config` struct, defaults, validation, and the `githost` Caddyfile global option parser. |
 | `pkg/githost/` | `GitHost` app module (provisioning, listener lifecycle) and the read-only smart HTTP handler. |
 | `pkg/access/` | Users file parsing, org ACL parsing, immutable access snapshots, key authentication, role resolution. |
 | `pkg/repo/` | Repo path parsing and safety checks, bare repo creation, repo listing over the filesystem. |
 | `pkg/backend/` | `Backend` interface, go-git server adapter, per-repo locking, push policy, config-repository tree validation. |
-| `pkg/hook/` | Best-effort post-push HTTP GET hooks. |
+| `pkg/filter/` | Blocking pre-push filters and best-effort post-push hooks over HTTP POST. |
 | `pkg/transport/` | SSH server, host key persistence, public-key auth, command allowlist, session dispatch, repository listing, admin repository routing. |
 | `www/Caddyfile` | Shipped Caddyfile, copied to `/srv/www` in the image. Serves `/srv/www` on `:80` and starts `githost` on `:22`. |
 | `test/unit.sh` | Canonical unit layer: one bounded builder container running `gofmt -l . && go vet ./... && go test -timeout=120s ./...`. |

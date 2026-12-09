@@ -3,8 +3,8 @@ package githost
 import (
 	"errors"
 	"fmt"
-	"time"
 	"text/template"
+	"time"
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp/templates"
@@ -98,7 +98,7 @@ func (t *TemplateFuncs) gitCommit(message string) error {
 		When:  time.Now(),
 	}
 	if _, err := wtTree.Commit(message, &git.CommitOptions{
-		Author:   sig,
+		Author:    sig,
 		Committer: sig,
 	}); err != nil {
 		return fmt.Errorf("git commit: %w", err)
@@ -174,7 +174,7 @@ func (g *GitHost) findWorktree() *backend.WorktreeConfig {
 
 // Compile-time interface checks.
 var (
-	_ caddy.Module           = (*TemplateFuncs)(nil)
-	_ caddy.Provisioner      = (*TemplateFuncs)(nil)
+	_ caddy.Module              = (*TemplateFuncs)(nil)
+	_ caddy.Provisioner         = (*TemplateFuncs)(nil)
 	_ templates.CustomFunctions = (*TemplateFuncs)(nil)
 )
