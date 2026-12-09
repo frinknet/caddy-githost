@@ -46,10 +46,10 @@ Caddyfile:
 ```caddyfile
 {
 	githost {
-		listen_addr :22
-		repo_root /var/lib/caddy/git
-		config_dir /etc/caddy/githost
-		config_repo server-access.git
+		listen :22
+		root /var/lib/caddy/git
+		config /etc/caddy/githost
+		access server-access.git
 		secret "correct horse battery staple"
 
 		# Block form: match only specific repos and files
@@ -64,6 +64,13 @@ Caddyfile:
 			repos  server-access.git
 			files  users admins
 			url http://localhost:8081/filter
+		}
+
+		# Mirror an upstream org over SSH; missing repos are fetched on demand
+		mirror git@github.com:acme {
+			keyfile /etc/caddy/keys/mirror_key
+			repos  acme/*
+			every  5m
 		}
 	}
 }
@@ -80,10 +87,10 @@ Equivalent JSON:
 {
   "apps": {
     "githost": {
-      "listen_addr": ":22",
-      "repo_root": "/var/lib/caddy/git",
-      "config_dir": "/etc/caddy/githost",
-      "config_repo": "server-access.git",
+      "listen": ":22",
+      "root": "/var/lib/caddy/git",
+      "config": "/etc/caddy/githost",
+      "access": "server-access.git",
       "secret": "correct horse battery staple",
       "hook": [
         { "repos": ["*.git"], "files": ["*"], "url": "http://localhost:8080/gitops" },
@@ -91,6 +98,9 @@ Equivalent JSON:
       ],
       "filter": [
         { "repos": ["server-access.git"], "files": ["users", "admins"], "url": "http://localhost:8081/filter" }
+      ],
+      "mirror": [
+        { "url": "git@github.com:acme", "keyfile": "/etc/caddy/keys/mirror_key", "repos": ["acme/*"], "every": "5m", "retain": "5h", "readonly": true }
       ]
     }
   }
@@ -98,7 +108,7 @@ Equivalent JSON:
 ```
 
 Defaults: `:22`, `/var/lib/githost/repos`, and `/var/caddy/config`.
-`repo_root` and `config_dir` must be absolute paths on the selected filesystem.
+`root` and `config` must be absolute paths on the selected filesystem.
 The app creates both directories during provisioning.
 
 Filesystem selection:
@@ -175,6 +185,40 @@ the git client as the error. No refs are moved until all matching filters return
 200.
 
 Config-repository pushes run hooks and filters after the access sync.
+
+### Mirroring upstream orgs
+
+`mirror` configures an upstream git org to mirror. When a client requests a
+repository that doesn't exist under `repo_root` but matches a mirror's `repos`
+glob, the repository is fetched from the upstream over SSH and cached locally
+under `repo_root`. Subsequent requests serve from the local cache. Mirrors are
+re-fetched on the `every` poll interval.
+
+Mirrors are read-only: local clients cannot push to a mirrored repository.
+
+```caddyfile
+githost {
+    mirror git@github.com:acme {
+        keyfile /etc/caddy/keys/mirror_key
+        repos  acme/*
+        every  5m
+        retain 5h
+    }
+}
+```
+
+- `url` (positional argument) is the upstream SSH org URL, e.g.
+  `git@github.com:acme` or `ssh://git@gitlab.com/org`.
+- `keyfile` is the path to a PEM private key file used to authenticate to the
+  upstream. The key is never logged.
+- `repos` is one or more glob patterns matched against repository paths.
+  `*` matches any characters including `/`. Empty matches everything.
+- `every` is a Go duration (e.g. `5m`, `1h`) controlling how often cached
+  repos are re-fetched from upstream. Defaults to `5m`.
+- `retain` is a Go duration (e.g. `5h`, `24h`). If set, cached repos whose
+  fetches fail continuously for longer than this are purged from `repo_root`.
+  A successful fetch resets the clock. Disabled by default.
+- `readonly` — present rejects local pushes to mirrored repos. Absent (default) allows local pushes.
 
 ### HTTP handler
 

@@ -1,6 +1,6 @@
 {
 	githost {
-		config_dir relative/config
+		config relative/config
 	}
 }
 

@@ -20,19 +20,19 @@ func (c *Config) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 		}
 		for d.NextBlock(0) {
 			switch d.Val() {
-			case "listen_addr":
+			case "listen":
 				if !d.Args(&c.ListenAddr) {
 					return d.ArgErr()
 				}
-			case "repo_root":
+			case "root":
 				if err := c.RepoRoot.UnmarshalCaddyfile(d); err != nil {
 					return err
 				}
-			case "config_dir":
+			case "config":
 				if err := c.ConfigDir.UnmarshalCaddyfile(d); err != nil {
 					return err
 				}
-			case "config_repo":
+			case "access":
 				if !d.Args(&c.ConfigRepo) {
 					return d.ArgErr()
 				}
@@ -53,6 +53,12 @@ func (c *Config) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 				} else {
 					c.Filters = append(c.Filters, rule)
 				}
+			case "mirror":
+				mirror, err := parseMirror(d)
+				if err != nil {
+					return err
+				}
+				c.Mirrors = append(c.Mirrors, mirror)
 			default:
 				return d.Errf("unrecognized githost subdirective %q", d.Val())
 			}
@@ -116,6 +122,65 @@ func parseRule(d *caddyfile.Dispenser) (Rule, error) {
 		return Rule{}, d.Errf("%s must be an http(s) URL: %q", kind, endpoint)
 	}
 	return Rule{Repos: []string{"*"}, Files: []string{"*"}, Refs: []string{"*"}, Handles: []string{"*"}, URL: endpoint}, nil
+}
+
+// parseMirror parses a mirror block:
+//   mirror <url> {
+//       key  <private key>
+//       repos <glob>...
+//       every <duration>
+//       read_only <bool>
+//   }
+// Simple form: mirror <url>
+func parseMirror(d *caddyfile.Dispenser) (Mirror, error) {
+	m := Mirror{}
+	if !d.Next() {
+		return m, d.ArgErr()
+	}
+	m.URL = d.Val()
+	// Look at the next token to decide block vs simple form.
+	if d.Next() {
+		if d.Val() == "{" {
+			// block form: fall through to subdirective loop
+		} else {
+			// simple form: put the token back (it's the closing "}")
+			d.Prev()
+			return m, nil
+		}
+	} else {
+		return m, nil // simple form, end of file
+	}
+	for d.Next() {
+		if d.Val() == "}" {
+			break
+		}
+		switch d.Val() {
+		case "keyfile":
+			args := d.RemainingArgs()
+			if len(args) != 1 {
+				return m, d.ArgErr()
+			}
+			m.Keyfile = args[0]
+		case "repos":
+			m.Repos = d.RemainingArgs()
+			if len(m.Repos) == 0 {
+				return m, d.ArgErr()
+			}
+		case "every":
+			if !d.Args(&m.Every) {
+				return m, d.ArgErr()
+			}
+		case "retain":
+			if !d.Args(&m.Retain) {
+				return m, d.ArgErr()
+			}
+		case "readonly":
+			m.Readonly = true
+		default:
+			return m, d.Errf("unrecognized mirror subdirective %q", d.Val())
+		}
+	}
+	return m, nil
 }
 
 func parseGlobalOption(d *caddyfile.Dispenser, _ any) (any, error) {

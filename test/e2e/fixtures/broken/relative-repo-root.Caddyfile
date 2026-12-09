@@ -1,6 +1,6 @@
 {
 	githost {
-		repo_root relative/repos
+		root relative/repos
 	}
 }
 

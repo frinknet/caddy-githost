@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/caddyconfig/httpcaddyfile"
@@ -10,10 +11,10 @@ import (
 
 func TestUnmarshalCaddyfile(t *testing.T) {
 	d := caddyfile.NewTestDispenser(`githost {
-		listen_addr :2222
-		repo_root /srv/git
-		config_dir /srv/config
-		config_repo acme-config.git
+		listen :2222
+		root /srv/git
+		config /srv/config
+		access acme-config.git
 		secret correct horse battery staple
 		hook http://localhost:8080/hook/one
 		hook https://localhost:8443/hook/two
@@ -66,7 +67,7 @@ func TestUnmarshalCaddyfileRejectsExtraArgs(t *testing.T) {
 
 func TestParseGlobalOption(t *testing.T) {
 	d := caddyfile.NewTestDispenser(`githost {
-		listen_addr :2222
+		listen :2222
 	}`)
 
 	val, err := parseGlobalOption(d, nil)
@@ -232,5 +233,97 @@ func TestUnmarshalCaddyfileSimpleForm(t *testing.T) {
 	}
 	if len(cfg.Filters) != 1 || cfg.Filters[0].URL != "http://localhost:18081/filter" {
 		t.Fatalf("filters = %#v", cfg.Filters)
+	}
+}
+
+func TestUnmarshalCaddyfileMirrorBlock(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`githost {
+		mirror git@github.com:acme {
+			keyfile /srv/keys/mirror_key
+			repos acme/*
+			every 5m
+			retain 5h
+			readonly
+		}
+	}`)
+
+	var cfg Config
+	if err := cfg.UnmarshalCaddyfile(d); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ApplyDefaults()
+
+	if len(cfg.Mirrors) != 1 {
+		t.Fatalf("expected 1 mirror, got %d", len(cfg.Mirrors))
+	}
+	m := cfg.Mirrors[0]
+	if m.URL != "git@github.com:acme" {
+		t.Errorf("mirror url = %q, want %q", m.URL, "git@github.com:acme")
+	}
+	if m.Keyfile != "/srv/keys/mirror_key" {
+		t.Errorf("mirror keyfile = %q", m.Keyfile)
+	}
+	if m.Retain != "5h" {
+		t.Errorf("mirror retain = %q, want %q", m.Retain, "5h")
+	}
+	if m.RetainDuration != 5*time.Hour {
+		t.Errorf("mirror RetainDuration = %v, want %v", m.RetainDuration, 5*time.Hour)
+	}
+	if len(m.Repos) != 1 || m.Repos[0] != "acme/*" {
+		t.Errorf("mirror repos = %#v", m.Repos)
+	}
+	if m.Every != "5m" {
+		t.Errorf("mirror every = %q, want %q", m.Every, "5m")
+	}
+	if !m.Readonly {
+		t.Errorf("mirror readonly = %v, want true", m.Readonly)
+	}
+}
+
+func TestUnmarshalCaddyfileMirrorSimpleForm(t *testing.T) {
+	d := caddyfile.NewTestDispenser(`githost {
+		mirror git@github.com:acme
+	}`)
+
+	var cfg Config
+	if err := cfg.UnmarshalCaddyfile(d); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(cfg.Mirrors) != 1 {
+		t.Fatalf("expected 1 mirror, got %d", len(cfg.Mirrors))
+	}
+	m := cfg.Mirrors[0]
+	if m.URL != "git@github.com:acme" {
+		t.Errorf("mirror url = %q, want %q", m.URL, "git@github.com:acme")
+	}
+}
+
+func TestApplyDefaultsMirror(t *testing.T) {
+	cfg := Config{
+		Mirrors: []Mirror{
+			{URL: "git@github.com:acme", Every: "1h", Retain: "5h"},
+			{URL: "git@gitlab.com:other"},
+		},
+	}
+	cfg.ApplyDefaults()
+
+	if len(cfg.Mirrors) != 2 {
+		t.Fatalf("expected 2 mirrors, got %d", len(cfg.Mirrors))
+	}
+	if cfg.Mirrors[0].PollInterval != time.Hour {
+		t.Errorf("mirror PollInterval = %v, want %v", cfg.Mirrors[0].PollInterval, time.Hour)
+	}
+	if cfg.Mirrors[1].PollInterval != DefaultMirrorPoll {
+		t.Errorf("mirror PollInterval default = %v, want %v", cfg.Mirrors[1].PollInterval, DefaultMirrorPoll)
+	}
+	if cfg.Mirrors[0].RetainDuration != 5*time.Hour {
+		t.Errorf("mirror RetainDuration = %v, want %v", cfg.Mirrors[0].RetainDuration, 5*time.Hour)
+	}
+	if cfg.Mirrors[1].RetainDuration != 0 {
+		t.Errorf("mirror RetainDuration default = %v, want 0", cfg.Mirrors[1].RetainDuration)
+	}
+	if cfg.Mirrors[0].Readonly || cfg.Mirrors[1].Readonly {
+		t.Errorf("mirrors should not be read-only by default")
 	}
 }

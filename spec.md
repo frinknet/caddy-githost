@@ -16,10 +16,13 @@ Implemented:
 - Repository listing over SSH with `githost-list` and a best-effort
   `git ls-remote` hint on stderr.
 - A config repository, `server-access.git` by default, whose main branch is
-  checked out as a worktree in `config_dir` and reloaded in process. Its
+  checked out as a worktree in `config` and reloaded in process. Its
   `users`, `admins`, and `<org>.access` files are plain text files.
 - A read-only smart HTTP handler (`http.handlers.githost`) for clone and
   fetch, sharing the app's users file, admins file, and org ACLs.
+- Upstream org mirroring via SSH (`mirror` global subdirective): missing repos
+  are fetched on demand and cached under `root`; re-fetched on a poll
+  interval. Mirrors are read-only.
 
 ## Goals and boundaries
 
@@ -52,10 +55,10 @@ Caddyfile global option:
 ```caddyfile
 {
 	githost {
-		listen_addr :22
-		repo_root /var/lib/githost/repos
-		config_dir /var/caddy/config
-		config_repo server-access.git
+		listen :22
+		root /var/lib/githost/repos
+		config /var/caddy/config
+		access server-access.git
 		secret "correct horse battery staple"
 	}
 }
@@ -65,10 +68,10 @@ Fields:
 
 | Field | JSON key | Default | Rules |
 | --- | --- | --- | --- |
-| Listen address | `listen_addr` | `:22` | `host:port`; binds the given interface, not only wildcard |
-| Repository root | `repo_root` | `/var/lib/githost/repos` | absolute path, created on provision |
-| Config directory | `config_dir` | `/var/caddy/config` | absolute path, created on provision |
-| Config repository | `config_repo` | `server-access.git` | one path component ending in `.git`, under `repo_root` |
+| Listen address | `listen` | `:22` | `host:port`; binds the given interface, not only wildcard |
+| Repository root | `root` | `/var/lib/githost/repos` | absolute path, created on provision |
+| Config directory | `config` | `/var/caddy/config` | absolute path, created on provision |
+| Config repository | `access` | `server-access.git` | one path component ending in `.git`, under `root` |
 | Host key secret | `secret` | empty | optional; derives the host key instead of storing it |
 
 Unknown subdirectives and extra arguments are rejected. There is no user list
@@ -79,8 +82,8 @@ It is registered after `basic_auth` so an authenticator can populate
 `http.auth.user.id`. The handler reads that handle, normalizes it to
 `@<handle>`, and serves read-only smart HTTP against the app's access store.
 
-Defaults are applied before validation. `Provision` creates `repo_root` and
-`config_dir`, opens the access store, resolves the host key, and builds the
+Defaults are applied before validation. `Provision` creates `root` and
+`config`, opens the access store, resolves the host key, and builds the
 transport and backend.
 
 ## Access model
@@ -131,7 +134,7 @@ missing or empty ACL file denies every repository in its org.
 
 ### Loading
 
-The access store reads `users`, `admins`, and `*.access` from `config_dir`,
+The access store reads `users`, `admins`, and `*.access` from `config`,
 parses them into an immutable snapshot, and swaps the snapshot atomically.
 Loading fails closed. Snapshots are refreshed on `caddy reload` and after a
 successful push to the config repository.
@@ -141,9 +144,9 @@ successful push to the config repository.
 A repository path is exactly `<org>/<name>.git`. A missing `.git` suffix is
 added; quotes and a leading slash are stripped. Reject deeper nesting, `..`,
 invalid characters, reserved names (`users`, `server-access`, `*.access`), and
-paths escaping `repo_root`.
+paths escaping `root`.
 
-Repositories are bare directories under `repo_root`. An `owner` pushing to a
+Repositories are bare directories under `root`. An `owner` pushing to a
 missing repository creates it with `HEAD` at `refs/heads/main`. Other roles
 cannot create repositories.
 
@@ -205,7 +208,7 @@ Validation rejects a tree whose ACL references an unknown handle, whose
 pushing handle. A rejected push leaves the installed files and the live
 snapshot unchanged.
 
-On success, the pushed tree is checked out into the worktree at `config_dir`,
+On success, the pushed tree is checked out into the worktree at `config`,
 any stale access file is removed, and the store swaps in the new snapshot. No
 `caddy reload` is needed. The config repository is not an org repository and
 never appears in listings.
@@ -231,7 +234,7 @@ PTYs, and forwarding, is rejected with a message on stderr and exit `1`.
 Errors are written to stderr before exiting `1`; success exits `0`.
 
 Path safety rejects empty paths, traversal segments, backslashes, deeper
-nesting, and paths escaping `repo_root`.
+nesting, and paths escaping `root`.
 
 ## HTTP transport
 
@@ -276,7 +279,7 @@ The secret is as sensitive as a private key. It must not be blank when set.
 
 ## Lifecycle
 
-1. `Provision`: apply defaults, validate, create `repo_root` and `config_dir`,
+1. `Provision`: apply defaults, validate, create `root` and `config`,
    sync the config worktree, open the access store, resolve the host key,
    construct the backend and server.
 2. `Start`: bind `net.Listen("tcp", listen_addr)` synchronously so bind and
@@ -285,6 +288,44 @@ The secret is as sensitive as a private key. It must not be blank when set.
 
 Reloading Caddy provisions a new instance and stops the old one; the host key
 persists through storage or the configured secret.
+
+## Mirroring
+
+`mirror` configures an upstream git org to mirror. Caddyfile form:
+
+```caddyfile
+githost {
+    mirror <url> {
+        keyfile   <path>
+        repos     <glob>...
+        every     <duration>
+        retain    <duration>
+        readonly
+    }
+}
+```
+
+- `url` — upstream SSH org URL, e.g. `git@github.com:acme`. The org
+  component is stripped and each requested repo path `<org>/<name>.git` is
+  appended to form the upstream URL.
+- `keyfile` — path to a PEM private key file for SSH authentication to the
+  upstream. Required.
+- `repos` — glob patterns matched against repo paths. `*` matches any
+  characters including `/`. Empty matches everything.
+- `every` — poll interval for re-fetching cached repos. Defaults to `5m`.
+- `retain` — optional Go duration. If set, cached repos whose fetches fail
+  continuously for longer than this are purged from `root`. A successful
+  fetch resets the clock. Disabled by default.
+- `readonly` — present rejects local pushes to mirrored repos. Absent (default) allows local pushes.
+
+When a client requests `<org>/<name>.git` that doesn't exist under `root`
+but matches a mirror's `repos` glob, the repo is bare-cloned from upstream and
+cached locally. Subsequent requests serve from the cache. On each poll
+interval, every cached repo matching the mirror is `git fetch`ed from upstream.
+Mirrors are read-only: `git-receive-pack` to a mirrored repo is refused.
+
+Host key verification for the upstream is permissive (any host key accepted).
+Pinning via `known_hosts` is a future configuration option.
 
 ## Backend
 
@@ -310,7 +351,7 @@ The go-git implementation:
   receive-pack, so deletion and pushes do not overlap active sessions.
 - Enforces coder ref prefixes and owner-only deletion in pre-receive hooks.
 - Validates config repository pushes through the same hooks and syncs the
-  pushed tree into the `config_dir` worktree.
+  pushed tree into the `config` worktree.
 
 ## Package layout
 
@@ -328,7 +369,7 @@ The go-git implementation:
 - Trusting the SSH username or `s.User()` as identity. Map verified keys to
   handles from the users file.
 - Rejecting only literal `..` without checking the joined path still stays
-  under `repo_root`.
+  under `root`.
 - Treating `githost-list` or a no-command session as a shell.
 - Emitting fake refs to advertise repositories.
 - Storing or logging the `secret`.

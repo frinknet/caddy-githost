@@ -1,6 +1,7 @@
 package githost
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
 	"github.com/frinknet/caddy-githost/pkg/config"
+	"github.com/frinknet/caddy-githost/pkg/mirror"
 	"github.com/frinknet/caddy-githost/pkg/transport"
 	"github.com/go-git/go-billy/v6"
 	"github.com/go-git/go-billy/v6/osfs"
@@ -29,6 +31,8 @@ type GitHost struct {
 	server    *transport.Server
 	store     *access.Store
 	backend   backend.Backend
+	fetcher   *mirror.Fetcher
+	startCtx  context.Context
 	worktrees []backend.WorktreeConfig
 	repoFS    billy.Filesystem
 	configFS  billy.Filesystem
@@ -42,6 +46,7 @@ func (GitHost) CaddyModule() caddy.ModuleInfo {
 }
 
 func (g *GitHost) Provision(ctx caddy.Context) error {
+	g.startCtx = ctx
 	g.ApplyDefaults()
 	if err := g.Validate(); err != nil {
 		return err
@@ -101,6 +106,7 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 		return err
 	}
 
+	g.fetcher = mirror.New(ctx.Logger(), g.RepoRoot.Path, g.Mirrors)
 	g.server = transport.NewServer(transport.Options{
 		ListenAddr:  g.ListenAddr,
 		RepoRoot:    g.RepoRoot.Path,
@@ -115,6 +121,7 @@ func (g *GitHost) Provision(ctx caddy.Context) error {
 		FilterRules: g.Filters,
 		Logger:      ctx.Logger(),
 		Worktrees:   g.worktrees,
+		Fetcher:     g.fetcher,
 	})
 	return nil
 }
@@ -141,14 +148,30 @@ func (g *GitHost) Start() error {
 	if g.server == nil {
 		return nil
 	}
-	return g.server.Start()
+	if err := g.server.Start(); err != nil {
+		return err
+	}
+	if g.fetcher != nil {
+		if err := g.fetcher.Start(g.startCtx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (g *GitHost) Stop() error {
 	if g.server == nil {
 		return nil
 	}
-	return g.server.Stop()
+	if err := g.server.Stop(); err != nil {
+		return err
+	}
+	if g.fetcher != nil {
+		if err := g.fetcher.Stop(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RegisterWorktree registers a worktree configuration for post-push updates.

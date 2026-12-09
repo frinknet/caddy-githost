@@ -1,7 +1,7 @@
 {
 	githost {
-		listen_addr :22
-		repo_root /var/lib/githost/repos
+		listen :22
+		root /var/lib/githost/repos
 	}
 }
 

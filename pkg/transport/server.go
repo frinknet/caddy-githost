@@ -12,6 +12,7 @@ import (
 	"github.com/frinknet/caddy-githost/pkg/access"
 	"github.com/frinknet/caddy-githost/pkg/backend"
 	"github.com/frinknet/caddy-githost/pkg/config"
+	"github.com/frinknet/caddy-githost/pkg/mirror"
 	"github.com/frinknet/caddy-githost/pkg/repo"
 	"github.com/gliderlabs/ssh"
 	"github.com/go-git/go-billy/v6"
@@ -38,6 +39,7 @@ type Options struct {
 	FilterRules []config.Rule
 	Logger      *zap.Logger
 	Worktrees   []backend.WorktreeConfig
+	Fetcher     *mirror.Fetcher
 }
 
 type Server struct {
@@ -53,6 +55,7 @@ type Server struct {
 	filterRules []config.Rule
 	logger      *zap.Logger
 	worktrees   []backend.WorktreeConfig
+	fetcher     *mirror.Fetcher
 	srv         *ssh.Server
 	ln          net.Listener
 	wg          sync.WaitGroup
@@ -76,6 +79,7 @@ func NewServer(opts Options) *Server {
 		filterRules: opts.FilterRules,
 		logger:      opts.Logger,
 		worktrees:   opts.Worktrees,
+		fetcher:     opts.Fetcher,
 	}
 	s.srv = &ssh.Server{
 		Addr:             opts.ListenAddr,
@@ -176,8 +180,21 @@ func (s *Server) handleSession(sess ssh.Session) {
 			return
 		}
 		if !repo.Exists(dir) {
-			s.fail(sess, "repository not found")
-			return
+			if s.fetcher != nil {
+				m := s.fetcher.Match(r.String())
+				if m != nil {
+					if err := s.fetcher.FetchUpstream(sess.Context(), m, r.String()); err != nil {
+						s.fail(sess, "repository not found and mirror fetch failed: "+err.Error())
+						return
+					}
+				} else {
+					s.fail(sess, "repository not found")
+					return
+				}
+			} else {
+				s.fail(sess, "repository not found")
+				return
+			}
 		}
 		s.writeListingHint(sess, handle)
 		err = s.backend.UploadPack(sess.Context(), req, sess, sess, sess.Stderr())

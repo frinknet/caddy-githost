@@ -123,9 +123,10 @@ git -C "$WORK/seed" add README
 git -C "$WORK/seed" -c user.name=e2e -c user.email=e2e@example.com commit -qm init
 git -C "$WORK/seed" push -q "$WORK/acme/app.git" HEAD:refs/heads/main
 
-for user in alice bob carol mallory; do
+for user in alice bob carol mallory mirror; do
 	ssh-keygen -q -t ed25519 -N '' -f "$WORK/id_$user"
 done
+
 
 user_line() {
 	key=$1
@@ -227,6 +228,7 @@ CID=$(timeout 60s docker run -d \
 	-v "$WORK/config:/srv/config" \
 	-v "$WORK/data:/var/lib/caddy" \
 	-v "$WORK/cache:/var/cache/caddy" \
+	-v "$WORK/id_mirror:/srv/keys/mirror_key:ro" \
 	"$IMAGE" run --config /etc/caddy/Caddyfile --adapter caddyfile)
 [ -n "$CID" ] || fail "docker run produced no container id"
 
@@ -273,6 +275,34 @@ if ! wait_for_ssh || ! wait_for_http; then
 		"$IMAGE" adapt --config /etc/caddy/Caddyfile --adapter caddyfile 2>&1 | head -40 || true
 	fail "SSH endpoint did not become ready; see diagnostics above"
 fi
+
+# ── Test 1.5: mirror fallback for missing repo ────
+echo ""
+echo "=== Test 1.5: mirror fallback for missing repo ==="
+MIRROR_URL="ssh://git@127.0.0.1:$PORT/acme/nonexistent.git"
+set +e
+GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 30s \
+	git clone -q "$MIRROR_URL" "$WORK/mirror-clone" 2>"$WORK/mirror.err"
+MIRROR_EXIT=$?
+set -e
+if [ "$MIRROR_EXIT" = "0" ]; then
+	echo "  FAIL: clone from non-existent mirror upstream succeeded"
+	FAIL=$((FAIL + 1))
+else
+	echo "  PASS: clone from non-existent mirror upstream failed"
+	PASS=$((PASS + 1))
+fi
+MIRROR_ERR=$(cat "$WORK/mirror.err" 2>/dev/null || true)
+echo "$MIRROR_ERR" | grep -q "mirror" && {
+	echo "  PASS: error mentions mirror"
+	PASS=$((PASS + 1))
+} || {
+	echo "  FAIL: error does not mention mirror"
+	echo "    got: $MIRROR_ERR"
+	FAIL=$((FAIL + 1))
+}
+check "mirror clone directory not created" "yes" "$(test ! -e "$WORK/mirror-clone" && echo yes || echo no)"
+check "mirror repo not created locally" "yes" "$(test ! -e "$WORK/acme/nonexistent.git" && echo yes || echo no)"
 
 # ── Test 2: clone and listing hint ────
 echo ""
@@ -432,7 +462,7 @@ fi
 
 GIT_SSH_COMMAND="$(ssh_for "$WORK/id_alice")" timeout 60s \
 	git -C "$WORK/admin" push -q "$ADMIN_URL" HEAD:refs/heads/main
-check "config_repo created on first push" "yes" "$(test -d "$WORK/githost-config.git" && echo yes || echo no)"
+check "access repo created on first push" "yes" "$(test -d "$WORK/githost-config.git" && echo yes || echo no)"
 check "config dir is a worktree" "yes" "$(test -f "$WORK/config/.git" && echo yes || echo no)"
 CONFIG_GIT=$(cat "$WORK/config/.git" 2>/dev/null || true)
 check "config worktree points to bare repo" "gitdir: /srv/git/githost-config.git" "$CONFIG_GIT"

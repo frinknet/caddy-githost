@@ -1,9 +1,9 @@
 {
 	githost {
-		listen_addr :2222
-		repo_root /srv/git
-		config_dir /srv/config
-		config_repo githost-config.git
+		listen :2222
+		root /srv/git
+		config /srv/config
+		access githost-config.git
 		secret e2e test phrase
 		hook {
 			repos *.git
@@ -19,6 +19,11 @@
 			repos *.git
 			files README
 			url http://host.docker.internal:{$E2E_FILTER_PORT:18081}/filter
+		}
+		mirror git@nonexistent.invalid:acme {
+			keyfile /srv/keys/mirror_key
+			repos acme/*
+			every 1s
 		}
 	}
 
